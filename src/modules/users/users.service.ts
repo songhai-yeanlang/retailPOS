@@ -266,8 +266,10 @@ export const updateUser = async (
 
     await usersModel.updateUserById(existing.id, fieldsToUpdate, connection);
 
-    if (fieldsToUpdate.isActive === false) {
+    if (fieldsToUpdate.isActive === false || fieldsToUpdate.role !== undefined) {
       await authService.revokeAllUserSessions(existing.id, connection);
+    } else if (fieldsToUpdate.email !== undefined) {
+      await authService.clearUserPasswordReset(existing.id, connection);
     }
 
     const updated = await usersModel.findUserById(existing.id, connection);
@@ -359,6 +361,10 @@ export const adminResetPassword = async (
 ): Promise<void> => {
   if (actor.role !== 'owner' && actor.role !== 'manager') {
     throw ApiError.forbidden('You do not have permission to manage user accounts');
+  }
+
+  if (actor.id === id) {
+    throw ApiError.badRequest('You cannot reset your own password here. Use change-password instead.');
   }
 
   const newPasswordHash = await bcrypt.hash(input.newPassword, BCRYPT_SALT_ROUNDS);

@@ -10,6 +10,7 @@ interface UserRow extends RowDataPacket {
   password: string;
   role: UserRole;
   is_active: number;
+  token_version: number;
   created_at: Date;
   updated_at: Date;
 }
@@ -21,6 +22,7 @@ interface SessionUserRow extends RowDataPacket {
   email: string | null;
   role: UserRole;
   is_active: number;
+  token_version: number;
 }
 
 interface RefreshTokenRow extends RowDataPacket {
@@ -40,6 +42,8 @@ interface PasswordResetRow extends RowDataPacket {
   expires_at: Date;
   verified_at: Date | null;
   is_unexpired: number;
+  age_seconds: number;
+  verified_age_seconds: number | null;
   created_at: Date;
 }
 
@@ -51,6 +55,7 @@ export interface AuthUserRecord {
   password: string;
   role: UserRole;
   isActive: boolean;
+  tokenVersion: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -62,9 +67,10 @@ export interface SessionUserRecord {
   email: string | null;
   role: UserRole;
   isActive: boolean;
+  tokenVersion: number;
 }
 
-export type PublicAuthUser = Omit<AuthUserRecord, 'password'>;
+export type PublicAuthUser = Omit<AuthUserRecord, 'password' | 'tokenVersion'>;
 
 export interface RefreshTokenRecord {
   id: number;
@@ -83,6 +89,8 @@ export interface PasswordResetRecord {
   expiresAt: Date;
   verifiedAt: Date | null;
   isUnexpired: boolean;
+  ageSeconds: number;
+  verifiedAgeSeconds: number | null;
   createdAt: Date;
 }
 
@@ -99,6 +107,7 @@ const USER_SELECT_COLUMNS = `
   password,
   role,
   is_active,
+  token_version,
   created_at,
   updated_at
 `;
@@ -112,6 +121,8 @@ const PASSWORD_RESET_SELECT_COLUMNS = `
   expires_at,
   verified_at,
   (expires_at > NOW()) AS is_unexpired,
+  TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_seconds,
+  TIMESTAMPDIFF(SECOND, verified_at, NOW()) AS verified_age_seconds,
   created_at
 `;
 
@@ -123,6 +134,7 @@ const mapUserRow = (row: UserRow): AuthUserRecord => ({
   password: row.password,
   role: row.role,
   isActive: Boolean(row.is_active),
+  tokenVersion: Number(row.token_version ?? 0),
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -134,6 +146,7 @@ const mapSessionUserRow = (row: SessionUserRow): SessionUserRecord => ({
   email: row.email,
   role: row.role,
   isActive: Boolean(row.is_active),
+  tokenVersion: Number(row.token_version ?? 0),
 });
 
 const mapRefreshTokenRow = (row: RefreshTokenRow): RefreshTokenRecord => ({
@@ -153,6 +166,11 @@ const mapPasswordResetRow = (row: PasswordResetRow): PasswordResetRecord => ({
   expiresAt: row.expires_at,
   verifiedAt: row.verified_at,
   isUnexpired: Boolean(row.is_unexpired),
+  ageSeconds: Math.max(0, Number(row.age_seconds ?? 0)),
+  verifiedAgeSeconds:
+    row.verified_age_seconds !== null && row.verified_age_seconds !== undefined
+      ? Math.max(0, Number(row.verified_age_seconds))
+      : null,
   createdAt: row.created_at,
 });
 
@@ -162,7 +180,7 @@ export const findSessionUserById = async (
 ): Promise<SessionUserRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<SessionUserRow[]>(
-    `SELECT id, full_name, username, email, role, is_active
+    `SELECT id, full_name, username, email, role, is_active, token_version
      FROM users
      WHERE id = ?
      LIMIT 1`,
@@ -288,6 +306,20 @@ export const updateUserPassword = async (
      SET password = ?
      WHERE id = ?`,
     [passwordHash, userId],
+  );
+  return result.affectedRows;
+};
+
+export const incrementUserTokenVersion = async (
+  userId: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    `UPDATE users
+     SET token_version = token_version + 1
+     WHERE id = ?`,
+    [userId],
   );
   return result.affectedRows;
 };
@@ -429,14 +461,14 @@ export const deleteExpiredPasswordResets = async (
 export const createRefreshToken = async (
   userId: number,
   hashedToken: string,
-  expiresAt: Date,
+  ttlSeconds: number,
   connection: PoolConnection | null = null,
 ): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO refresh_tokens (user_id, token, expires_at)
-     VALUES (?, ?, ?)`,
-    [userId, hashedToken, expiresAt],
+     VALUES (?, ?, DATE_ADD(NOW(), INTERVAL ? SECOND))`,
+    [userId, hashedToken, ttlSeconds],
   );
   return Number(result.insertId);
 };
@@ -509,6 +541,7 @@ export const authModel = {
   findUserByIdForUpdate,
   updateUserProfileById,
   updateUserPassword,
+  incrementUserTokenVersion,
   upsertPasswordResetOtp,
   findPasswordResetByUserIdForUpdate,
   incrementPasswordResetAttempts,

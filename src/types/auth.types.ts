@@ -9,10 +9,12 @@ export interface AuthUser {
 }
 
 export interface JwtTokenPayload {
-  sub: number;
+  sub: string;
   username: string;
   role: UserRole;
-  type?: 'access' | 'refresh';
+  tokenVersion: number;
+  type: 'access' | 'refresh';
+  jti?: string;
   iat?: number;
   exp?: number;
 }

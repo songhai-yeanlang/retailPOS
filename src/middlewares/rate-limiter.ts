@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import type { Options, RateLimitRequestHandler } from 'express-rate-limit';
+import env from '../config/env.config';
 
 export interface CustomRateLimiterOptions {
   windowMs: number;
@@ -31,13 +32,26 @@ export const createRateLimiter = (options: CustomRateLimiterOptions): RateLimitR
 
 export const apiRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  limit: 200,
+  limit: env.rateLimit.apiMax,
   message: 'Too many API requests from this IP, please try again after 15 minutes',
+});
+
+export const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit: 15,
+  skipSuccessfulRequests: true,
+  message: 'Too many failed login attempts, please try again after 15 minutes',
+});
+
+export const otpRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit: 10,
+  message: 'Too many password reset attempts, please try again after 15 minutes',
 });
 
 export const authRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  limit: 15,
+  limit: 30,
   message: 'Too many authentication attempts, please try again after 15 minutes',
 });
 

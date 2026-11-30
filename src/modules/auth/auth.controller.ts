@@ -31,7 +31,7 @@ export const login = async (req: Request, res: Response, next: NextFunction): Pr
 export const refreshToken = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
     const payload = req.body as RefreshTokenInput;
-    const data = await authService.refreshTokens(payload);
+    const data = await authService.refreshTokens(payload, getRequestMeta(req));
 
     res.status(200).json({
       success: true,

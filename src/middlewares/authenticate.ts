@@ -5,6 +5,14 @@ import authService from '../modules/auth/auth.service';
 import type { UserRole } from '../types/auth.types';
 import ApiError from '../utils/api-error';
 
+interface AccessTokenClaims {
+  userId: number;
+  tokenVersion: number;
+}
+
+const MAX_BEARER_TOKEN_LENGTH = 2048;
+const POSITIVE_INT_STRING_REGEX = /^[1-9]\d*$/;
+
 const extractBearerToken = (authHeader: string | undefined): string | null => {
   if (!authHeader) {
     return null;
@@ -12,14 +20,31 @@ const extractBearerToken = (authHeader: string | undefined): string | null => {
 
   const parts = authHeader.trim().split(/\s+/);
   const [scheme, token] = parts;
-  if (parts.length !== 2 || !scheme || !token || scheme.toLowerCase() !== 'bearer') {
+  if (
+    parts.length !== 2 ||
+    !scheme ||
+    !token ||
+    scheme.toLowerCase() !== 'bearer' ||
+    token.length > MAX_BEARER_TOKEN_LENGTH
+  ) {
     return null;
   }
 
   return token;
 };
 
-const parseUserIdFromToken = (decoded: string | jwt.JwtPayload): number | null => {
+const parseStrictPositiveInt = (value: unknown): number | null => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === 'string' && POSITIVE_INT_STRING_REGEX.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+};
+
+const parseAccessTokenClaims = (decoded: string | jwt.JwtPayload): AccessTokenClaims | null => {
   if (typeof decoded !== 'object' || decoded === null) {
     return null;
   }
@@ -28,14 +53,21 @@ const parseUserIdFromToken = (decoded: string | jwt.JwtPayload): number | null =
     return null;
   }
 
-  const rawId = decoded.sub ?? ('id' in decoded ? decoded.id : undefined);
-  const parsedId = typeof rawId === 'number' ? rawId : Number(rawId);
-
-  if (!Number.isInteger(parsedId) || parsedId <= 0) {
+  const parsedId = parseStrictPositiveInt(decoded.sub);
+  if (parsedId === null) {
     return null;
   }
 
-  return parsedId;
+  const rawTokenVersion = 'tokenVersion' in decoded ? decoded.tokenVersion : undefined;
+  if (
+    typeof rawTokenVersion !== 'number' ||
+    !Number.isSafeInteger(rawTokenVersion) ||
+    rawTokenVersion < 0
+  ) {
+    return null;
+  }
+
+  return { userId: parsedId, tokenVersion: rawTokenVersion };
 };
 
 export const authenticate = async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
@@ -55,12 +87,12 @@ export const authenticate = async (req: Request, _res: Response, next: NextFunct
       throw ApiError.unauthorized('Invalid authentication token');
     }
 
-    const userId = parseUserIdFromToken(decoded);
-    if (!userId) {
+    const claims = parseAccessTokenClaims(decoded);
+    if (!claims) {
       throw ApiError.unauthorized('Invalid token payload');
     }
 
-    req.user = await authService.getAuthenticatedSessionUser(userId);
+    req.user = await authService.getAuthenticatedSessionUser(claims.userId, claims.tokenVersion);
     next();
   } catch (error: unknown) {
     next(error);

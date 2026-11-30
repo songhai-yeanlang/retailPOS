@@ -1,4 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
+import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import auditLogsService from './audit-logs.service';
 import type { ListAuditLogsQuery } from './audit-logs.service';
 
@@ -35,8 +37,12 @@ export const getAuditLogById = async (req: Request, res: Response, next: NextFun
 
 export const deleteAuditLogById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const id = Number(req.params.id);
-    await auditLogsService.deleteAuditLogById(id);
+    await auditLogsService.deleteAuditLogById(req.user, id, getRequestMeta(req));
 
     res.status(200).json({
       success: true,
@@ -48,9 +54,13 @@ export const deleteAuditLogById = async (req: Request, res: Response, next: Next
   }
 };
 
-export const deleteAllAuditLogs = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
+export const deleteAllAuditLogs = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const data = await auditLogsService.deleteAllAuditLogs();
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
+    const data = await auditLogsService.deleteAllAuditLogs(req.user, getRequestMeta(req));
 
     res.status(200).json({
       success: true,

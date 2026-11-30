@@ -44,6 +44,13 @@ export const shutdown = async (signal: string, exitCode = 0): Promise<void> => {
 
 export const startServer = async (): Promise<void> => {
   try {
+    if (env.jwt.isRefreshSecretDerived) {
+      logger.warn('JWT_REFRESH_SECRET is not set or matches JWT_SECRET; using a derived development secret. Set a distinct JWT_REFRESH_SECRET in .env.');
+    }
+    if (env.jwt.isWeakSecret) {
+      logger.warn('JWT_SECRET is shorter than 32 characters; use a stronger random secret before production.');
+    }
+
     await connectDB();
     await verifyMailer();
 

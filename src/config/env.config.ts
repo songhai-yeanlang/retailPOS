@@ -1,8 +1,11 @@
+import crypto from 'node:crypto';
 import dotenv from 'dotenv';
 
 dotenv.config();
 
 type NodeEnv = 'development' | 'production' | 'test';
+
+const MIN_PRODUCTION_SECRET_LENGTH = 32;
 
 const getRequiredEnv = (key: string): string => {
   const value = process.env[key]?.trim();
@@ -29,6 +32,36 @@ const parseNumberEnv = (key: string, fallback: number): number => {
   return parsed;
 };
 
+const JWT_DURATION_PATTERN =
+  /^(\d+(?:\.\d+)?)\s*(ms|msecs?|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?|y|yrs?|years?)?$/i;
+
+const parseJwtDurationEnv = (key: string, fallback: string): string | number => {
+  const value = getOptionalEnv(key, fallback);
+  const match = JWT_DURATION_PATTERN.exec(value);
+  const numericPart = match ? Number(match[1]) : Number.NaN;
+  const unitPart = match?.[2];
+
+  if (!match || !Number.isFinite(numericPart) || numericPart <= 0) {
+    throw new Error(
+      `Environment variable ${key} must be a valid positive duration (e.g. "15m", "7d", "3600"), received "${value}"`,
+    );
+  }
+
+  // In jsonwebtoken, bare numeric strings (e.g. "3600") are parsed as milliseconds by `ms`,
+  // whereas numeric values (e.g. 3600) are interpreted as seconds.
+  if (!unitPart) {
+    const seconds = Math.floor(numericPart);
+    if (seconds < 1) {
+      throw new Error(
+        `Environment variable ${key} in seconds must be at least 1, received "${value}"`,
+      );
+    }
+    return seconds;
+  }
+
+  return value;
+};
+
 const parseNodeEnv = (raw: string | undefined): NodeEnv => {
   if (raw === 'production' || raw === 'test' || raw === 'development') {
     return raw;
@@ -46,7 +79,7 @@ const parseCorsOrigins = (raw: string): string | string[] => {
     .filter((origin) => origin.length > 0);
 
   const firstOrigin = origins[0];
-  if (!firstOrigin) {
+  if (!firstOrigin || origins.includes('*')) {
     return '*';
   }
 
@@ -54,16 +87,48 @@ const parseCorsOrigins = (raw: string): string | string[] => {
 };
 
 const nodeEnv = parseNodeEnv(process.env.NODE_ENV);
+const isProduction = nodeEnv === 'production';
+const corsOrigin = parseCorsOrigins(getOptionalEnv('CORS_ORIGIN', '*'));
 const jwtSecret = getRequiredEnv('JWT_SECRET');
+const rawRefreshSecret = process.env.JWT_REFRESH_SECRET?.trim();
+const isRefreshSecretDerived = !rawRefreshSecret || rawRefreshSecret === jwtSecret;
+
+if (isProduction) {
+  if (corsOrigin === '*') {
+    throw new Error('CORS_ORIGIN cannot be "*" in production. Configure explicit allowed origins.');
+  }
+  if (jwtSecret.length < MIN_PRODUCTION_SECRET_LENGTH) {
+    throw new Error(
+      `JWT_SECRET must be at least ${MIN_PRODUCTION_SECRET_LENGTH} characters long in production`,
+    );
+  }
+  if (!rawRefreshSecret || rawRefreshSecret.length < MIN_PRODUCTION_SECRET_LENGTH) {
+    throw new Error(
+      `JWT_REFRESH_SECRET must be explicitly set and at least ${MIN_PRODUCTION_SECRET_LENGTH} characters long in production`,
+    );
+  }
+  if (rawRefreshSecret === jwtSecret) {
+    throw new Error('JWT_REFRESH_SECRET must be different from JWT_SECRET in production');
+  }
+}
+
+const jwtRefreshSecret =
+  rawRefreshSecret && rawRefreshSecret !== jwtSecret
+    ? rawRefreshSecret
+    : crypto.createHash('sha256').update(`${jwtSecret}:retail-pos-refresh`).digest('hex');
 
 export const env = {
   nodeEnv,
   isDevelopment: nodeEnv === 'development',
-  isProduction: nodeEnv === 'production',
+  isProduction,
   port: parseNumberEnv('PORT', 3009),
 
   cors: {
-    origin: parseCorsOrigins(getOptionalEnv('CORS_ORIGIN', '*')),
+    origin: corsOrigin,
+  },
+
+  rateLimit: {
+    apiMax: parseNumberEnv('API_RATE_LIMIT', 1000),
   },
 
   db: {
@@ -77,9 +142,11 @@ export const env = {
 
   jwt: {
     secret: jwtSecret,
-    expiresIn: getOptionalEnv('JWT_EXPIRES_IN', '1d'),
-    refreshSecret: getOptionalEnv('JWT_REFRESH_SECRET', jwtSecret),
-    refreshExpiresIn: getOptionalEnv('JWT_REFRESH_EXPIRES_IN', '7d'),
+    expiresIn: parseJwtDurationEnv('JWT_EXPIRES_IN', '15m'),
+    refreshSecret: jwtRefreshSecret,
+    refreshExpiresIn: parseJwtDurationEnv('JWT_REFRESH_EXPIRES_IN', '7d'),
+    isRefreshSecretDerived,
+    isWeakSecret: jwtSecret.length < MIN_PRODUCTION_SECRET_LENGTH,
   },
 
   mail: {

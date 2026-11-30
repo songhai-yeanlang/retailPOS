@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS users (
     email VARCHAR(100) UNIQUE NULL,                      
     password VARCHAR(255) NOT NULL,                     
     role ENUM('owner', 'manager', 'cashier') NOT NULL DEFAULT 'cashier',
-    is_active TINYINT(1) NOT NULL DEFAULT 1,            
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    token_version INT UNSIGNED NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;

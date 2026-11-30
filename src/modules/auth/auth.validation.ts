@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { booleanField } from '../../utils/validation.util';
 
 const passwordField = Joi.string().min(6).max(100).required().messages({
   'string.empty': 'Password is required',
@@ -24,8 +25,10 @@ export const loginSchema: ValidationSchema = {
 
 export const refreshTokenSchema: ValidationSchema = {
   body: Joi.object({
-    refreshToken: Joi.string().trim().min(10).required().messages({
+    refreshToken: Joi.string().trim().min(10).max(1000).required().messages({
       'string.empty': 'Refresh token is required',
+      'string.min': 'Invalid refresh token',
+      'string.max': 'Invalid refresh token',
       'any.required': 'Refresh token is required',
     }),
   }),
@@ -33,8 +36,22 @@ export const refreshTokenSchema: ValidationSchema = {
 
 export const logoutSchema: ValidationSchema = {
   body: Joi.object({
-    refreshToken: Joi.string().trim().min(10).optional(),
-    allDevices: Joi.boolean().optional().default(false),
+    allDevices: booleanField().optional().default(false),
+    refreshToken: Joi.string()
+      .trim()
+      .min(10)
+      .max(1000)
+      .when('allDevices', {
+        is: true,
+        then: Joi.optional(),
+        otherwise: Joi.required(),
+      })
+      .messages({
+        'string.empty': 'Refresh token is required when logging out a single device',
+        'string.min': 'Invalid refresh token',
+        'string.max': 'Invalid refresh token',
+        'any.required': 'Refresh token is required when logging out a single device',
+      }),
   }),
 };
 
