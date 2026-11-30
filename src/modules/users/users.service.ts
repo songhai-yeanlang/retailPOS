@@ -292,6 +292,7 @@ export const updateUser = async (actor: AuthUser, id: number, input: UpdateUserI
 
     if (fieldsToUpdate.isActive === false) {
       await authModel.deleteAllUserRefreshTokens(existing.id, connection);
+      await authModel.deleteUserPasswordReset(existing.id, connection);
     }
 
     const updated = await usersModel.findUserById(existing.id, connection);
@@ -355,6 +356,7 @@ export const updateUserStatus = async (actor: AuthUser, id: number, input: Updat
 
     if (!input.isActive) {
       await authModel.deleteAllUserRefreshTokens(existing.id, connection);
+      await authModel.deleteUserPasswordReset(existing.id, connection);
     }
 
     const updated = await usersModel.findUserById(existing.id, connection);
@@ -402,6 +404,7 @@ export const adminResetPassword = async (actor: AuthUser, id: number, input: Adm
 
     await usersModel.resetUserPasswordById(existing.id, newPasswordHash, connection);
     await authModel.deleteAllUserRefreshTokens(existing.id, connection);
+    await authModel.deleteUserPasswordReset(existing.id, connection);
 
     await auditLogsModel.createAuditLog(
       {

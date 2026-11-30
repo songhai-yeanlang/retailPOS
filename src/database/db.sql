@@ -28,8 +28,6 @@ CREATE TABLE IF NOT EXISTS users (
     password VARCHAR(255) NOT NULL,                     
     role ENUM('owner', 'manager', 'cashier') NOT NULL DEFAULT 'cashier',
     is_active TINYINT(1) NOT NULL DEFAULT 1,            
-    reset_token VARCHAR(255) NULL,                        
-    reset_token_expires DATETIME NULL,                  
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
@@ -48,7 +46,23 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 4. Categories Table (Product Categories)
+-- 4. Password Resets Table (OTP Verification & Reset Tokens)
+-- ==========================================
+CREATE TABLE IF NOT EXISTS password_resets (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL UNIQUE,
+    otp_hash VARCHAR(255) NULL,
+    reset_token_hash VARCHAR(255) NULL UNIQUE,
+    attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    expires_at DATETIME NOT NULL,
+    verified_at DATETIME NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_password_resets_expires (expires_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- ==========================================
+-- 5. Categories Table (Product Categories)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS categories (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -58,7 +72,7 @@ CREATE TABLE IF NOT EXISTS categories (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 5. Suppliers Table (Vendors / Distributors)
+-- 6. Suppliers Table (Vendors / Distributors)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS suppliers (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -69,7 +83,7 @@ CREATE TABLE IF NOT EXISTS suppliers (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 6. Products Table (Inventory / Items)
+-- 7. Products Table (Inventory / Items)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS products (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -90,7 +104,7 @@ CREATE TABLE IF NOT EXISTS products (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 7. Customers Table (Buyers / Members)
+-- 8. Customers Table (Buyers / Members)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS customers (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -103,7 +117,7 @@ CREATE TABLE IF NOT EXISTS customers (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 8. Payment Methods Table (Cash, ABA KHQR, ACLEDA KHQR, etc.)
+-- 9. Payment Methods Table (Cash, ABA KHQR, ACLEDA KHQR, etc.)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS payment_methods (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -117,7 +131,7 @@ CREATE TABLE IF NOT EXISTS payment_methods (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 9. Sales Table (Sales Invoices / POS Headers)
+-- 10. Sales Table (Sales Invoices / POS Headers)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS sales (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -143,7 +157,7 @@ CREATE TABLE IF NOT EXISTS sales (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 10. Sale Items Table (Line Items per Invoice)
+-- 11. Sale Items Table (Line Items per Invoice)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS sale_items (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -158,7 +172,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 11. Purchases Table (Stock-In Headers)
+-- 12. Purchases Table (Stock-In Headers)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS purchases (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -175,7 +189,7 @@ CREATE TABLE IF NOT EXISTS purchases (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 12. Purchase Items Table (Line Items per Purchase)
+-- 13. Purchase Items Table (Line Items per Purchase)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS purchase_items (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -189,7 +203,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 13. Audit Logs Table (Track Critical User Actions)
+-- 14. Audit Logs Table (Track Critical User Actions)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,

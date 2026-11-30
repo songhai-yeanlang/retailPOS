@@ -13,8 +13,8 @@ dist/
 uploads/*
 !uploads/.gitkeep
 
-scripts/*
-!scripts/.gitkeep
+src/scripts/*
+!src/scripts/.gitkeep
 
 # Logs & OS files
 *.log
@@ -23,3 +23,5 @@ npm-debug.log*
 Thumbs.db
 
 FIVE_LAYERS_GUIDE.md
+
+api.json

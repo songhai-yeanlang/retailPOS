@@ -9,6 +9,7 @@ import type {
   RefreshTokenInput,
   RequestMetadata,
   ResetPasswordInput,
+  VerifyOtpInput,
 } from './auth.service';
 
 const getRequestMeta = (req: Request): RequestMetadata => ({
@@ -109,8 +110,23 @@ export const forgotPassword = async (req: Request, res: Response, next: NextFunc
 
     res.status(200).json({
       success: true,
-      message: 'If an account with that email exists, a password reset email has been sent',
+      message: 'If an account with that email exists, an OTP verification code has been sent',
       data: null,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+export const verifyOtp = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const payload = req.body as VerifyOtpInput;
+    const data = await authService.verifyOtp(payload, getRequestMeta(req));
+
+    res.status(200).json({
+      success: true,
+      message: 'OTP verified successfully',
+      data,
     });
   } catch (error: unknown) {
     next(error);
@@ -139,6 +155,7 @@ export const authController = {
   getMe,
   changePassword,
   forgotPassword,
+  verifyOtp,
   resetPassword,
 };
 
