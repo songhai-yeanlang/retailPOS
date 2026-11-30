@@ -1,7 +1,9 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import type { PaymentMethodType, SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
-export type PaymentMethodType = 'cash' | 'qr' | 'card' | 'other';
+export type { PaymentMethodType };
 
 interface PaymentMethodRow extends RowDataPacket {
   id: number;
@@ -40,7 +42,7 @@ export interface FindPaymentMethodsFilters {
   isActive?: boolean;
   search?: string;
   sortBy: PaymentMethodSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindPaymentMethodsResult {
@@ -86,10 +88,6 @@ const SORT_COLUMN_MAP: Record<PaymentMethodSortField, string> = {
   salesCount: 'sales_count',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapPaymentMethodRow = (row: PaymentMethodRow): PaymentMethodRecord => ({
   id: Number(row.id),
   name: row.name,
@@ -102,7 +100,10 @@ const mapPaymentMethodRow = (row: PaymentMethodRow): PaymentMethodRecord => ({
   createdAt: row.created_at,
 });
 
-export const findPaymentMethods = async (filters: FindPaymentMethodsFilters, connection: PoolConnection | null = null): Promise<FindPaymentMethodsResult> => {
+export const findPaymentMethods = async (
+  filters: FindPaymentMethodsFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindPaymentMethodsResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -128,7 +129,8 @@ export const findPaymentMethods = async (filters: FindPaymentMethodsFilters, con
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 'pm.created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 'pm.id' ? `pm.id ${orderDirection}` : `${sortColumn} ${orderDirection}, pm.id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 'pm.id' ? `pm.id ${orderDirection}` : `${sortColumn} ${orderDirection}, pm.id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
 
   const [countRows] = await db.query<CountRow[]>(
@@ -158,7 +160,10 @@ export const findPaymentMethods = async (filters: FindPaymentMethodsFilters, con
   };
 };
 
-export const findPaymentMethodById = async (id: number, connection: PoolConnection | null = null): Promise<PaymentMethodRecord | null> => {
+export const findPaymentMethodById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<PaymentMethodRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<PaymentMethodRow[]>(
     `SELECT ${PAYMENT_METHOD_SELECT_COLUMNS}
@@ -171,7 +176,10 @@ export const findPaymentMethodById = async (id: number, connection: PoolConnecti
   return rows[0] ? mapPaymentMethodRow(rows[0]) : null;
 };
 
-export const findPaymentMethodBasicById = async (id: number, connection: PoolConnection | null = null): Promise<PaymentMethodRecord | null> => {
+export const findPaymentMethodBasicById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<PaymentMethodRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<PaymentMethodRow[]>(
     `SELECT id, name, type, account_name, account_number, qr_image, is_active, created_at
@@ -184,7 +192,10 @@ export const findPaymentMethodBasicById = async (id: number, connection: PoolCon
   return rows[0] ? mapPaymentMethodRow(rows[0]) : null;
 };
 
-export const findPaymentMethodByIdForUpdate = async (id: number, connection: PoolConnection): Promise<PaymentMethodRecord | null> => {
+export const findPaymentMethodByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<PaymentMethodRecord | null> => {
   const [rows] = await connection.query<PaymentMethodRow[]>(
     `SELECT id, name, type, account_name, account_number, qr_image, is_active, created_at
      FROM payment_methods
@@ -197,7 +208,11 @@ export const findPaymentMethodByIdForUpdate = async (id: number, connection: Poo
   return rows[0] ? mapPaymentMethodRow(rows[0]) : null;
 };
 
-export const findPaymentMethodByName = async (name: string, excludeId?: number, connection: PoolConnection | null = null): Promise<PaymentMethodRecord | null> => {
+export const findPaymentMethodByName = async (
+  name: string,
+  excludeId?: number,
+  connection: PoolConnection | null = null,
+): Promise<PaymentMethodRecord | null> => {
   const db = getExecutor(connection);
   if (excludeId !== undefined) {
     const [rows] = await db.query<PaymentMethodRow[]>(
@@ -221,7 +236,10 @@ export const findPaymentMethodByName = async (name: string, excludeId?: number, 
   return rows[0] ? mapPaymentMethodRow(rows[0]) : null;
 };
 
-export const createPaymentMethod = async (fields: CreatePaymentMethodFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createPaymentMethod = async (
+  fields: CreatePaymentMethodFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO payment_methods (name, type, account_name, account_number, qr_image, is_active)
@@ -239,7 +257,11 @@ export const createPaymentMethod = async (fields: CreatePaymentMethodFields, con
   return Number(result.insertId);
 };
 
-export const updatePaymentMethodById = async (id: number, fields: UpdatePaymentMethodFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updatePaymentMethodById = async (
+  id: number,
+  fields: UpdatePaymentMethodFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -290,7 +312,11 @@ export const updatePaymentMethodById = async (id: number, fields: UpdatePaymentM
   return result.affectedRows;
 };
 
-export const updatePaymentMethodStatusById = async (id: number, isActive: boolean, connection: PoolConnection | null = null): Promise<number> => {
+export const updatePaymentMethodStatusById = async (
+  id: number,
+  isActive: boolean,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE payment_methods
@@ -302,7 +328,10 @@ export const updatePaymentMethodStatusById = async (id: number, isActive: boolea
   return result.affectedRows;
 };
 
-export const deletePaymentMethodById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deletePaymentMethodById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM payment_methods WHERE id = ?',

@@ -23,6 +23,23 @@ export const getExecutor = (connection: PoolConnection | null = null): DbExecuto
   return connection ?? pool;
 };
 
+export const withTransaction = async <T>(
+  callback: (connection: PoolConnection) => Promise<T>,
+): Promise<T> => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await callback(connection);
+    await connection.commit();
+    return result;
+  } catch (error: unknown) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
+
 export const connectDB = async (): Promise<void> => {
   const connection = await pool.getConnection();
   try {

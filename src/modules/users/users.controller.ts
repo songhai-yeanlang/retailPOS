@@ -1,19 +1,14 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import usersService from './users.service';
 import type {
   AdminResetPasswordInput,
   CreateUserInput,
   ListUsersQuery,
-  RequestMetadata,
   UpdateUserInput,
   UpdateUserStatusInput,
 } from './users.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const listUsers = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

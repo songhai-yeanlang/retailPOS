@@ -45,11 +45,12 @@ const parseCorsOrigins = (raw: string): string | string[] => {
     .map((origin) => origin.trim())
     .filter((origin) => origin.length > 0);
 
-  if (origins.length === 0) {
+  const firstOrigin = origins[0];
+  if (!firstOrigin) {
     return '*';
   }
 
-  return origins.length === 1 ? origins[0] : origins;
+  return origins.length === 1 ? firstOrigin : origins;
 };
 
 const nodeEnv = parseNodeEnv(process.env.NODE_ENV);

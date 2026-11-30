@@ -1,19 +1,16 @@
 import bcrypt from 'bcryptjs';
-import pool from '../../config/db.config';
+import { withTransaction } from '../../config/db.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser, UserRole } from '../../types/auth.types';
+import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import auditLogsModel from '../audit-logs/audit-logs.model';
-import authModel from '../auth/auth.model';
+import { isForeignKeyReferenceError, normalizeNullableEmail } from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
+import authService from '../auth/auth.service';
 import usersModel from './users.model';
 import type { UpdateUserFields, UserRecord, UserSortField } from './users.model';
 
 const BCRYPT_SALT_ROUNDS = 10;
-
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
 
 export interface ListUsersQuery {
   page: number;
@@ -22,7 +19,7 @@ export interface ListUsersQuery {
   isActive?: boolean;
   search?: string;
   sortBy: UserSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface PaginatedUsersResult {
@@ -55,16 +52,6 @@ export interface AdminResetPasswordInput {
   newPassword: string;
 }
 
-const normalizeNullableEmail = (value: string | null | undefined): string | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value.trim() === '') {
-    return null;
-  }
-  return value.trim().toLowerCase();
-};
-
 const toAuditSnapshot = (user: UserRecord): Record<string, unknown> => ({
   fullName: user.fullName,
   username: user.username,
@@ -72,13 +59,6 @@ const toAuditSnapshot = (user: UserRecord): Record<string, unknown> => ({
   role: user.role,
   isActive: user.isActive,
 });
-
-const isForeignKeyReferenceError = (error: unknown): boolean => {
-  if (typeof error !== 'object' || error === null || !('code' in error)) {
-    return false;
-  }
-  return error.code === 'ER_ROW_IS_REFERENCED' || error.code === 'ER_ROW_IS_REFERENCED_2';
-};
 
 const assertCanManageTargetUser = (actor: AuthUser, target: UserRecord): void => {
   if (actor.role !== 'owner' && actor.role !== 'manager') {
@@ -122,7 +102,11 @@ export const getUserById = async (id: number): Promise<UserRecord> => {
   return user;
 };
 
-export const createUser = async (actor: AuthUser, input: CreateUserInput, meta: RequestMetadata): Promise<UserRecord> => {
+export const createUser = async (
+  actor: AuthUser,
+  input: CreateUserInput,
+  meta: RequestMetadata,
+): Promise<UserRecord> => {
   const normalizedFullName = input.fullName.trim();
   const normalizedUsername = input.username.trim();
   const normalizedEmail = normalizeNullableEmail(input.email) ?? null;
@@ -145,10 +129,7 @@ export const createUser = async (actor: AuthUser, input: CreateUserInput, meta: 
 
   const passwordHash = await bcrypt.hash(input.password, BCRYPT_SALT_ROUNDS);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existingUsername = await usersModel.findUserByUsername(normalizedUsername, undefined, connection);
     if (existingUsername) {
       throw ApiError.conflict('Username already exists');
@@ -178,7 +159,7 @@ export const createUser = async (actor: AuthUser, input: CreateUserInput, meta: 
       throw ApiError.internal('Failed to retrieve created user');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'CREATE_USER',
@@ -192,17 +173,16 @@ export const createUser = async (actor: AuthUser, input: CreateUserInput, meta: 
       connection,
     );
 
-    await connection.commit();
     return created;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateUser = async (actor: AuthUser, id: number, input: UpdateUserInput, meta: RequestMetadata): Promise<UserRecord> => {
+export const updateUser = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateUserInput,
+  meta: RequestMetadata,
+): Promise<UserRecord> => {
   const normalizedFullName = input.fullName !== undefined ? input.fullName.trim() : undefined;
   const normalizedUsername = input.username !== undefined ? input.username.trim() : undefined;
   const normalizedEmail = normalizeNullableEmail(input.email);
@@ -219,10 +199,7 @@ export const updateUser = async (actor: AuthUser, id: number, input: UpdateUserI
     throw ApiError.forbidden('Managers cannot assign owner or manager roles');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await usersModel.findUserByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('User not found');
@@ -284,15 +261,13 @@ export const updateUser = async (actor: AuthUser, id: number, input: UpdateUserI
     }
 
     if (Object.keys(fieldsToUpdate).length === 0) {
-      await connection.commit();
       return existing;
     }
 
     await usersModel.updateUserById(existing.id, fieldsToUpdate, connection);
 
     if (fieldsToUpdate.isActive === false) {
-      await authModel.deleteAllUserRefreshTokens(existing.id, connection);
-      await authModel.deleteUserPasswordReset(existing.id, connection);
+      await authService.revokeAllUserSessions(existing.id, connection);
     }
 
     const updated = await usersModel.findUserById(existing.id, connection);
@@ -300,7 +275,7 @@ export const updateUser = async (actor: AuthUser, id: number, input: UpdateUserI
       throw ApiError.internal('Failed to retrieve updated user');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_USER',
@@ -314,21 +289,17 @@ export const updateUser = async (actor: AuthUser, id: number, input: UpdateUserI
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateUserStatus = async (actor: AuthUser, id: number, input: UpdateUserStatusInput, meta: RequestMetadata): Promise<UserRecord> => {
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+export const updateUserStatus = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateUserStatusInput,
+  meta: RequestMetadata,
+): Promise<UserRecord> => {
+  return withTransaction(async (connection) => {
     const existing = await usersModel.findUserByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('User not found');
@@ -341,7 +312,6 @@ export const updateUserStatus = async (actor: AuthUser, id: number, input: Updat
     }
 
     if (existing.isActive === input.isActive) {
-      await connection.commit();
       return existing;
     }
 
@@ -355,8 +325,7 @@ export const updateUserStatus = async (actor: AuthUser, id: number, input: Updat
     await usersModel.updateUserStatusById(existing.id, input.isActive, connection);
 
     if (!input.isActive) {
-      await authModel.deleteAllUserRefreshTokens(existing.id, connection);
-      await authModel.deleteUserPasswordReset(existing.id, connection);
+      await authService.revokeAllUserSessions(existing.id, connection);
     }
 
     const updated = await usersModel.findUserById(existing.id, connection);
@@ -364,7 +333,7 @@ export const updateUserStatus = async (actor: AuthUser, id: number, input: Updat
       throw ApiError.internal('Failed to retrieve updated user');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_USER_STATUS',
@@ -378,23 +347,23 @@ export const updateUserStatus = async (actor: AuthUser, id: number, input: Updat
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const adminResetPassword = async (actor: AuthUser, id: number, input: AdminResetPasswordInput, meta: RequestMetadata): Promise<void> => {
+export const adminResetPassword = async (
+  actor: AuthUser,
+  id: number,
+  input: AdminResetPasswordInput,
+  meta: RequestMetadata,
+): Promise<void> => {
+  if (actor.role !== 'owner' && actor.role !== 'manager') {
+    throw ApiError.forbidden('You do not have permission to manage user accounts');
+  }
+
   const newPasswordHash = await bcrypt.hash(input.newPassword, BCRYPT_SALT_ROUNDS);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const existing = await usersModel.findUserByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('User not found');
@@ -403,10 +372,9 @@ export const adminResetPassword = async (actor: AuthUser, id: number, input: Adm
     assertCanManageTargetUser(actor, existing);
 
     await usersModel.resetUserPasswordById(existing.id, newPasswordHash, connection);
-    await authModel.deleteAllUserRefreshTokens(existing.id, connection);
-    await authModel.deleteUserPasswordReset(existing.id, connection);
+    await authService.revokeAllUserSessions(existing.id, connection);
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'ADMIN_RESET_PASSWORD',
@@ -419,17 +387,14 @@ export const adminResetPassword = async (actor: AuthUser, id: number, input: Adm
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const deleteUser = async (actor: AuthUser, id: number, meta: RequestMetadata): Promise<void> => {
+export const deleteUser = async (
+  actor: AuthUser,
+  id: number,
+  meta: RequestMetadata,
+): Promise<void> => {
   if (actor.role !== 'owner') {
     throw ApiError.forbidden('Only owners can delete user accounts');
   }
@@ -438,10 +403,7 @@ export const deleteUser = async (actor: AuthUser, id: number, meta: RequestMetad
     throw ApiError.badRequest('You cannot delete your own account');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const existing = await usersModel.findUserByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('User not found');
@@ -465,7 +427,7 @@ export const deleteUser = async (actor: AuthUser, id: number, meta: RequestMetad
       throw error;
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'DELETE_USER',
@@ -478,14 +440,7 @@ export const deleteUser = async (actor: AuthUser, id: number, meta: RequestMetad
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const usersService = {

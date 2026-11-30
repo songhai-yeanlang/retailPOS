@@ -4,8 +4,8 @@ import multer from 'multer';
 import env from '../config/env.config';
 import type { ApiResponse } from '../types/api.types';
 import ApiError from '../utils/api-error';
+import { deleteUploadedFile } from '../utils/file-storage.util';
 import logger from '../utils/logger.util';
-import { deleteUploadedFile } from './upload';
 
 interface MySqlErrorLike {
   code: string;
@@ -90,10 +90,15 @@ const mapKnownError = (error: unknown): ApiError | null => {
   return null;
 };
 
-export const errorHandler = (err: unknown, req: Request, res: Response, _next: NextFunction): void => {
+export const errorHandler = (err: unknown, req: Request, res: Response, next: NextFunction): void => {
   // Clean up any newly written upload if the request failed downstream
   if (req.file?.path) {
     void deleteUploadedFile(req.file.path);
+  }
+
+  if (res.headersSent) {
+    next(err);
+    return;
   }
 
   const mappedError = mapKnownError(err);

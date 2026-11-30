@@ -38,6 +38,23 @@ export const logoutSchema: ValidationSchema = {
   }),
 };
 
+export const updateProfileSchema: ValidationSchema = {
+  body: Joi.object({
+    fullName: Joi.string().trim().min(1).max(100).optional().messages({
+      'string.empty': 'Full name cannot be empty',
+      'string.max': 'Full name must not exceed 100 characters',
+    }),
+    email: Joi.string().trim().lowercase().email().max(100).allow('', null).optional().messages({
+      'string.email': 'Email must be a valid email address',
+      'string.max': 'Email must not exceed 100 characters',
+    }),
+  })
+    .min(1)
+    .messages({
+      'object.min': 'At least one profile field must be provided',
+    }),
+};
+
 export const changePasswordSchema: ValidationSchema = {
   body: Joi.object({
     currentPassword: Joi.string().min(1).max(100).required().messages({
@@ -97,6 +114,7 @@ export const authValidation = {
   loginSchema,
   refreshTokenSchema,
   logoutSchema,
+  updateProfileSchema,
   changePasswordSchema,
   forgotPasswordSchema,
   verifyOtpSchema,

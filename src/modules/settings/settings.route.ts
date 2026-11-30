@@ -3,8 +3,8 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import settingsController from './settings.controller';
 import {
-    updateExchangeRateSchema,
-    updateSettingsSchema,
+  updateExchangeRateSchema,
+  updateSettingsSchema,
 } from './settings.validation';
 
 const router = Router();

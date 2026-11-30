@@ -1,22 +1,20 @@
-import pool from '../../config/db.config';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
+import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import auditLogsModel from '../audit-logs/audit-logs.model';
+import { normalizeNullableText } from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
 import categoriesModel from './categories.model';
 import type { CategoryRecord, CategorySortField, UpdateCategoryFields } from './categories.model';
-
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
 
 export interface ListCategoriesQuery {
   page: number;
   limit: number;
   search?: string;
   sortBy: CategorySortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface PaginatedCategoriesResult {
@@ -34,16 +32,6 @@ export interface UpdateCategoryInput {
   description?: string | null;
 }
 
-const normalizeNullableText = (value: string | null | undefined): string | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value.trim() === '') {
-    return null;
-  }
-  return value.trim();
-};
-
 const toAuditSnapshot = (category: CategoryRecord): Record<string, unknown> => ({
   name: category.name,
   description: category.description,
@@ -53,6 +41,17 @@ const assertCanManageCategories = (actor: AuthUser): void => {
   if (actor.role !== 'owner' && actor.role !== 'manager') {
     throw ApiError.forbidden('You do not have permission to manage categories');
   }
+};
+
+export const ensureCategoryExists = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<CategoryRecord> => {
+  const category = await categoriesModel.findCategoryById(id, connection);
+  if (!category) {
+    throw ApiError.badRequest('Selected category does not exist');
+  }
+  return category;
 };
 
 export const listCategories = async (query: ListCategoriesQuery): Promise<PaginatedCategoriesResult> => {
@@ -86,7 +85,11 @@ export const getCategoryById = async (id: number): Promise<CategoryRecord> => {
   return category;
 };
 
-export const createCategory = async (actor: AuthUser, input: CreateCategoryInput, meta: RequestMetadata): Promise<CategoryRecord> => {
+export const createCategory = async (
+  actor: AuthUser,
+  input: CreateCategoryInput,
+  meta: RequestMetadata,
+): Promise<CategoryRecord> => {
   assertCanManageCategories(actor);
 
   const normalizedName = input.name.trim();
@@ -96,10 +99,7 @@ export const createCategory = async (actor: AuthUser, input: CreateCategoryInput
     throw ApiError.badRequest('Category name is required');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const duplicate = await categoriesModel.findCategoryByName(normalizedName, undefined, connection);
     if (duplicate) {
       throw ApiError.conflict('Category name already exists');
@@ -118,7 +118,7 @@ export const createCategory = async (actor: AuthUser, input: CreateCategoryInput
       throw ApiError.internal('Failed to retrieve created category');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'CREATE_CATEGORY',
@@ -132,17 +132,16 @@ export const createCategory = async (actor: AuthUser, input: CreateCategoryInput
       connection,
     );
 
-    await connection.commit();
     return created;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateCategory = async (actor: AuthUser, id: number, input: UpdateCategoryInput, meta: RequestMetadata): Promise<CategoryRecord> => {
+export const updateCategory = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateCategoryInput,
+  meta: RequestMetadata,
+): Promise<CategoryRecord> => {
   assertCanManageCategories(actor);
 
   const normalizedName = input.name !== undefined ? input.name.trim() : undefined;
@@ -152,10 +151,7 @@ export const updateCategory = async (actor: AuthUser, id: number, input: UpdateC
     throw ApiError.badRequest('Category name cannot be empty');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await categoriesModel.findCategoryByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Category not found');
@@ -177,7 +173,6 @@ export const updateCategory = async (actor: AuthUser, id: number, input: UpdateC
 
     if (Object.keys(fieldsToUpdate).length === 0) {
       const current = await categoriesModel.findCategoryById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
@@ -188,7 +183,7 @@ export const updateCategory = async (actor: AuthUser, id: number, input: UpdateC
       throw ApiError.internal('Failed to retrieve updated category');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_CATEGORY',
@@ -202,23 +197,18 @@ export const updateCategory = async (actor: AuthUser, id: number, input: UpdateC
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const deleteCategory = async (actor: AuthUser, id: number, meta: RequestMetadata): Promise<void> => {
+export const deleteCategory = async (
+  actor: AuthUser,
+  id: number,
+  meta: RequestMetadata,
+): Promise<void> => {
   assertCanManageCategories(actor);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const existing = await categoriesModel.findCategoryByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Category not found');
@@ -226,7 +216,7 @@ export const deleteCategory = async (actor: AuthUser, id: number, meta: RequestM
 
     await categoriesModel.deleteCategoryById(existing.id, connection);
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'DELETE_CATEGORY',
@@ -239,17 +229,11 @@ export const deleteCategory = async (actor: AuthUser, id: number, meta: RequestM
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const categoriesService = {
+  ensureCategoryExists,
   listCategories,
   getCategoryById,
   createCategory,

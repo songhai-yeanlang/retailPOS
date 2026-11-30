@@ -3,10 +3,10 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import purchasesController from './purchases.controller';
 import {
-    createPurchaseSchema,
-    listPurchasesSchema,
-    purchaseIdParamSchema,
-    updatePurchaseStatusSchema,
+  createPurchaseSchema,
+  listPurchasesSchema,
+  purchaseIdParamSchema,
+  updatePurchaseStatusSchema,
 } from './purchases.validation';
 
 const router = Router();

@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { idParamField } from '../../utils/validation.util';
 
 const nameField = Joi.string().trim().min(1).max(150).messages({
   'string.empty': 'Supplier name is required',
@@ -27,12 +28,7 @@ export const listSuppliersSchema: ValidationSchema = {
 
 export const supplierIdParamSchema: ValidationSchema = {
   params: Joi.object({
-    id: Joi.number().integer().positive().required().messages({
-      'number.base': 'Supplier ID must be a valid number',
-      'number.integer': 'Supplier ID must be an integer',
-      'number.positive': 'Supplier ID must be a positive integer',
-      'any.required': 'Supplier ID is required',
-    }),
+    id: idParamField('Supplier ID'),
   }),
 };
 

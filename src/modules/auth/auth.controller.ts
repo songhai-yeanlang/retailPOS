@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import authService from './auth.service';
 import type {
   ChangePasswordInput,
@@ -7,15 +8,10 @@ import type {
   LoginInput,
   LogoutInput,
   RefreshTokenInput,
-  RequestMetadata,
   ResetPasswordInput,
+  UpdateProfileInput,
   VerifyOtpInput,
 } from './auth.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const login = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -77,6 +73,25 @@ export const getMe = async (req: Request, res: Response, next: NextFunction): Pr
     res.status(200).json({
       success: true,
       message: 'Authenticated user retrieved successfully',
+      data,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+export const updateMe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
+    const payload = req.body as UpdateProfileInput;
+    const data = await authService.updateMe(req.user.id, payload, getRequestMeta(req));
+
+    res.status(200).json({
+      success: true,
+      message: 'Profile updated successfully',
       data,
     });
   } catch (error: unknown) {
@@ -153,6 +168,7 @@ export const authController = {
   refreshToken,
   logout,
   getMe,
+  updateMe,
   changePassword,
   forgotPassword,
   verifyOtp,

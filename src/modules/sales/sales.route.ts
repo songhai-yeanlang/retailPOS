@@ -3,11 +3,11 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import salesController from './sales.controller';
 import {
-    createSaleSchema,
-    listSalesSchema,
-    saleIdParamSchema,
-    saleInvoiceParamSchema,
-    updateSaleStatusSchema,
+  createSaleSchema,
+  listSalesSchema,
+  saleIdParamSchema,
+  saleInvoiceParamSchema,
+  updateSaleStatusSchema,
 } from './sales.validation';
 
 const router = Router();

@@ -1,6 +1,8 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
 import type { UserRole } from '../../types/auth.types';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface UserRow extends RowDataPacket {
   id: number;
@@ -37,7 +39,7 @@ export interface FindUsersFilters {
   isActive?: boolean;
   search?: string;
   sortBy: UserSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindUsersResult {
@@ -81,10 +83,6 @@ const SORT_COLUMN_MAP: Record<UserSortField, string> = {
   createdAt: 'created_at',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapUserRow = (row: UserRow): UserRecord => ({
   id: Number(row.id),
   fullName: row.full_name,
@@ -96,7 +94,10 @@ const mapUserRow = (row: UserRow): UserRecord => ({
   updatedAt: row.updated_at,
 });
 
-export const findUsers = async (filters: FindUsersFilters, connection: PoolConnection | null = null): Promise<FindUsersResult> => {
+export const findUsers = async (
+  filters: FindUsersFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindUsersResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -122,7 +123,8 @@ export const findUsers = async (filters: FindUsersFilters, connection: PoolConne
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 'created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 'id' ? `id ${orderDirection}` : `${sortColumn} ${orderDirection}, id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 'id' ? `id ${orderDirection}` : `${sortColumn} ${orderDirection}, id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
 
   const [countRows] = await db.query<CountRow[]>(
@@ -152,7 +154,10 @@ export const findUsers = async (filters: FindUsersFilters, connection: PoolConne
   };
 };
 
-export const findUserById = async (id: number, connection: PoolConnection | null = null): Promise<UserRecord | null> => {
+export const findUserById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<UserRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<UserRow[]>(
     `SELECT ${USER_PUBLIC_COLUMNS}
@@ -165,7 +170,10 @@ export const findUserById = async (id: number, connection: PoolConnection | null
   return rows[0] ? mapUserRow(rows[0]) : null;
 };
 
-export const findUserByIdForUpdate = async (id: number, connection: PoolConnection): Promise<UserRecord | null> => {
+export const findUserByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<UserRecord | null> => {
   const [rows] = await connection.query<UserRow[]>(
     `SELECT ${USER_PUBLIC_COLUMNS}
      FROM users
@@ -178,7 +186,11 @@ export const findUserByIdForUpdate = async (id: number, connection: PoolConnecti
   return rows[0] ? mapUserRow(rows[0]) : null;
 };
 
-export const findUserByUsername = async (username: string, excludeUserId?: number, connection: PoolConnection | null = null): Promise<UserRecord | null> => {
+export const findUserByUsername = async (
+  username: string,
+  excludeUserId?: number,
+  connection: PoolConnection | null = null,
+): Promise<UserRecord | null> => {
   const db = getExecutor(connection);
   if (excludeUserId !== undefined) {
     const [rows] = await db.query<UserRow[]>(
@@ -202,7 +214,11 @@ export const findUserByUsername = async (username: string, excludeUserId?: numbe
   return rows[0] ? mapUserRow(rows[0]) : null;
 };
 
-export const findUserByEmail = async (email: string, excludeUserId?: number, connection: PoolConnection | null = null): Promise<UserRecord | null> => {
+export const findUserByEmail = async (
+  email: string,
+  excludeUserId?: number,
+  connection: PoolConnection | null = null,
+): Promise<UserRecord | null> => {
   const db = getExecutor(connection);
   if (excludeUserId !== undefined) {
     const [rows] = await db.query<UserRow[]>(
@@ -226,7 +242,9 @@ export const findUserByEmail = async (email: string, excludeUserId?: number, con
   return rows[0] ? mapUserRow(rows[0]) : null;
 };
 
-export const countActiveOwners = async (connection: PoolConnection | null = null): Promise<number> => {
+export const countActiveOwners = async (
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<CountRow[]>(
     `SELECT COUNT(*) AS total
@@ -248,7 +266,10 @@ export const countActiveOwnersForUpdate = async (connection: PoolConnection): Pr
   return rows.length;
 };
 
-export const createUser = async (fields: CreateUserFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createUser = async (
+  fields: CreateUserFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO users (full_name, username, email, password, role, is_active)
@@ -266,7 +287,11 @@ export const createUser = async (fields: CreateUserFields, connection: PoolConne
   return Number(result.insertId);
 };
 
-export const updateUserById = async (id: number, fields: UpdateUserFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updateUserById = async (
+  id: number,
+  fields: UpdateUserFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -312,7 +337,11 @@ export const updateUserById = async (id: number, fields: UpdateUserFields, conne
   return result.affectedRows;
 };
 
-export const updateUserStatusById = async (id: number, isActive: boolean, connection: PoolConnection | null = null): Promise<number> => {
+export const updateUserStatusById = async (
+  id: number,
+  isActive: boolean,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE users
@@ -324,7 +353,11 @@ export const updateUserStatusById = async (id: number, isActive: boolean, connec
   return result.affectedRows;
 };
 
-export const resetUserPasswordById = async (id: number, passwordHash: string, connection: PoolConnection | null = null): Promise<number> => {
+export const resetUserPasswordById = async (
+  id: number,
+  passwordHash: string,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE users
@@ -336,7 +369,10 @@ export const resetUserPasswordById = async (id: number, passwordHash: string, co
   return result.affectedRows;
 };
 
-export const deleteUserById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteUserById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM users WHERE id = ?',

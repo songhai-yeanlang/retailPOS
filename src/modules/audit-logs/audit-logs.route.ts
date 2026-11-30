@@ -3,8 +3,8 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import auditLogsController from './audit-logs.controller';
 import {
-    auditLogIdParamSchema,
-    listAuditLogsSchema,
+  auditLogIdParamSchema,
+  listAuditLogsSchema,
 } from './audit-logs.validation';
 
 const router = Router();

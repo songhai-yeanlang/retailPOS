@@ -1,6 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
-import type { PaymentMethodType } from '../payments/payments.model';
+import type { PaymentMethodType } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 export type SaleStatus = 'completed' | 'cancelled' | 'refunded';
 export type SaleSortField = 'id' | 'createdAt' | 'totalAmount' | 'status';
@@ -232,10 +233,6 @@ const SORT_COLUMN_MAP: Record<SaleSortField, string> = {
   createdAt: 'sa.created_at',
   totalAmount: 'sa.total_amount',
   status: 'sa.status',
-};
-
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
 };
 
 const mapSaleRow = (row: SaleRow): SaleRecord => ({

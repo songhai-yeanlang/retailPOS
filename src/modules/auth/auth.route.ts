@@ -10,6 +10,7 @@ import {
     logoutSchema,
     refreshTokenSchema,
     resetPasswordSchema,
+    updateProfileSchema,
     verifyOtpSchema,
 } from './auth.validation';
 
@@ -22,6 +23,7 @@ router.post('/verify-otp', authRateLimiter, validate(verifyOtpSchema), authContr
 router.post('/reset-password', authRateLimiter, validate(resetPasswordSchema), authController.resetPassword);
 
 router.get('/me', authenticate, authController.getMe);
+router.patch('/me', authenticate, validate(updateProfileSchema), authController.updateMe);
 router.post('/logout', authenticate, validate(logoutSchema), authController.logout);
 router.put('/change-password', authRateLimiter, authenticate, validate(changePasswordSchema), authController.changePassword);
 

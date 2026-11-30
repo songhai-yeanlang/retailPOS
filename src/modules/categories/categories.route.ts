@@ -3,10 +3,10 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import categoriesController from './categories.controller';
 import {
-    categoryIdParamSchema,
-    createCategorySchema,
-    listCategoriesSchema,
-    updateCategorySchema,
+  categoryIdParamSchema,
+  createCategorySchema,
+  listCategoriesSchema,
+  updateCategorySchema,
 } from './categories.validation';
 
 const router = Router();

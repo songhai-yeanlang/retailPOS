@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { idParamField } from '../../utils/validation.util';
 
 const nameField = Joi.string().trim().min(1).max(100).messages({
   'string.empty': 'Category name is required',
@@ -23,12 +24,7 @@ export const listCategoriesSchema: ValidationSchema = {
 
 export const categoryIdParamSchema: ValidationSchema = {
   params: Joi.object({
-    id: Joi.number().integer().positive().required().messages({
-      'number.base': 'Category ID must be a valid number',
-      'number.integer': 'Category ID must be an integer',
-      'number.positive': 'Category ID must be a positive integer',
-      'any.required': 'Category ID is required',
-    }),
+    id: idParamField('Category ID'),
   }),
 };
 

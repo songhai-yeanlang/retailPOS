@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { booleanField, idParamField } from '../../utils/validation.util';
 
 const PAYMENT_TYPES = ['cash', 'qr', 'card', 'other'] as const;
 
@@ -26,7 +27,7 @@ export const listPaymentMethodsSchema: ValidationSchema = {
     page: Joi.number().empty('').integer().min(1).default(1),
     limit: Joi.number().empty('').integer().min(1).max(100).default(20),
     type: typeField.empty('').optional(),
-    isActive: Joi.boolean().empty('').optional(),
+    isActive: booleanField().empty('').optional(),
     search: Joi.string().trim().empty('').max(100).optional(),
     sortBy: Joi.string().trim().empty('').valid('id', 'name', 'type', 'createdAt', 'salesCount').default('createdAt'),
     sortOrder: Joi.string().trim().empty('').lowercase().valid('asc', 'desc').default('desc'),
@@ -35,12 +36,7 @@ export const listPaymentMethodsSchema: ValidationSchema = {
 
 export const paymentMethodIdParamSchema: ValidationSchema = {
   params: Joi.object({
-    id: Joi.number().integer().positive().required().messages({
-      'number.base': 'Payment method ID must be a valid number',
-      'number.integer': 'Payment method ID must be an integer',
-      'number.positive': 'Payment method ID must be a positive integer',
-      'any.required': 'Payment method ID is required',
-    }),
+    id: idParamField('Payment method ID'),
   }),
 };
 
@@ -50,7 +46,7 @@ export const createPaymentMethodSchema: ValidationSchema = {
     type: typeField.empty('').default('cash'),
     accountName: accountNameField.optional(),
     accountNumber: accountNumberField.optional(),
-    isActive: Joi.boolean().empty('').default(true),
+    isActive: booleanField().empty('').default(true),
   }),
 };
 
@@ -64,15 +60,15 @@ export const updatePaymentMethodSchema: ValidationSchema = {
     type: typeField.empty('').optional(),
     accountName: accountNameField.optional(),
     accountNumber: accountNumberField.optional(),
-    isActive: Joi.boolean().empty('').optional(),
-    removeQrImage: Joi.boolean().empty('').optional(),
+    isActive: booleanField().empty('').optional(),
+    removeQrImage: booleanField().empty('').optional(),
   }),
 };
 
 export const updatePaymentMethodStatusSchema: ValidationSchema = {
   params: paymentMethodIdParamSchema.params,
   body: Joi.object({
-    isActive: Joi.boolean().required().messages({
+    isActive: booleanField().required().messages({
       'boolean.base': 'isActive must be a boolean',
       'any.required': 'isActive is required',
     }),

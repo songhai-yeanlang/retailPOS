@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { booleanField, idParamField } from '../../utils/validation.util';
 
 const USER_ROLES = ['owner', 'manager', 'cashier'] as const;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]+$/;
@@ -33,7 +34,7 @@ export const listUsersSchema: ValidationSchema = {
     page: Joi.number().empty('').integer().min(1).default(1),
     limit: Joi.number().empty('').integer().min(1).max(100).default(20),
     role: roleField.empty('').optional(),
-    isActive: Joi.boolean().empty('').optional(),
+    isActive: booleanField().empty('').optional(),
     search: Joi.string().trim().empty('').max(100).optional(),
     sortBy: Joi.string().trim().empty('').valid('id', 'fullName', 'username', 'role', 'createdAt').default('createdAt'),
     sortOrder: Joi.string().trim().empty('').lowercase().valid('asc', 'desc').default('desc'),
@@ -42,12 +43,7 @@ export const listUsersSchema: ValidationSchema = {
 
 export const userIdParamSchema: ValidationSchema = {
   params: Joi.object({
-    id: Joi.number().integer().positive().required().messages({
-      'number.base': 'User ID must be a valid number',
-      'number.integer': 'User ID must be an integer',
-      'number.positive': 'User ID must be a positive integer',
-      'any.required': 'User ID is required',
-    }),
+    id: idParamField('User ID'),
   }),
 };
 
@@ -62,7 +58,7 @@ export const createUserSchema: ValidationSchema = {
     email: emailField.optional(),
     password: passwordField.required(),
     role: roleField.default('cashier'),
-    isActive: Joi.boolean().default(true),
+    isActive: booleanField().default(true),
   }),
 };
 
@@ -76,7 +72,7 @@ export const updateUserSchema: ValidationSchema = {
     username: usernameField.optional(),
     email: emailField.optional(),
     role: roleField.optional(),
-    isActive: Joi.boolean().optional(),
+    isActive: booleanField().optional(),
   })
     .min(1)
     .messages({
@@ -87,7 +83,7 @@ export const updateUserSchema: ValidationSchema = {
 export const updateUserStatusSchema: ValidationSchema = {
   params: userIdParamSchema.params,
   body: Joi.object({
-    isActive: Joi.boolean().required().messages({
+    isActive: booleanField().required().messages({
       'boolean.base': 'isActive must be a boolean',
       'any.required': 'isActive is required',
     }),

@@ -1,5 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface SupplierRow extends RowDataPacket {
   id: number;
@@ -30,7 +32,7 @@ export interface FindSuppliersFilters {
   limit: number;
   search?: string;
   sortBy: SupplierSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindSuppliersResult {
@@ -66,10 +68,6 @@ const SORT_COLUMN_MAP: Record<SupplierSortField, string> = {
   purchaseCount: 'purchase_count',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapSupplierRow = (row: SupplierRow): SupplierRecord => ({
   id: Number(row.id),
   name: row.name,
@@ -79,7 +77,10 @@ const mapSupplierRow = (row: SupplierRow): SupplierRecord => ({
   createdAt: row.created_at,
 });
 
-export const findSuppliers = async (filters: FindSuppliersFilters, connection: PoolConnection | null = null): Promise<FindSuppliersResult> => {
+export const findSuppliers = async (
+  filters: FindSuppliersFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindSuppliersResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -93,7 +94,8 @@ export const findSuppliers = async (filters: FindSuppliersFilters, connection: P
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 's.created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 's.id' ? `s.id ${orderDirection}` : `${sortColumn} ${orderDirection}, s.id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 's.id' ? `s.id ${orderDirection}` : `${sortColumn} ${orderDirection}, s.id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
 
   const [countRows] = await db.query<CountRow[]>(
@@ -123,7 +125,10 @@ export const findSuppliers = async (filters: FindSuppliersFilters, connection: P
   };
 };
 
-export const findSupplierById = async (id: number, connection: PoolConnection | null = null): Promise<SupplierRecord | null> => {
+export const findSupplierById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<SupplierRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<SupplierRow[]>(
     `SELECT ${SUPPLIER_SELECT_COLUMNS}
@@ -136,7 +141,10 @@ export const findSupplierById = async (id: number, connection: PoolConnection | 
   return rows[0] ? mapSupplierRow(rows[0]) : null;
 };
 
-export const findSupplierByIdForUpdate = async (id: number, connection: PoolConnection): Promise<SupplierRecord | null> => {
+export const findSupplierByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<SupplierRecord | null> => {
   const [rows] = await connection.query<SupplierRow[]>(
     `SELECT id, name, phone, address, created_at
      FROM suppliers
@@ -149,7 +157,11 @@ export const findSupplierByIdForUpdate = async (id: number, connection: PoolConn
   return rows[0] ? mapSupplierRow(rows[0]) : null;
 };
 
-export const findSupplierByName = async (name: string, excludeSupplierId?: number, connection: PoolConnection | null = null): Promise<SupplierRecord | null> => {
+export const findSupplierByName = async (
+  name: string,
+  excludeSupplierId?: number,
+  connection: PoolConnection | null = null,
+): Promise<SupplierRecord | null> => {
   const db = getExecutor(connection);
   if (excludeSupplierId !== undefined) {
     const [rows] = await db.query<SupplierRow[]>(
@@ -173,7 +185,10 @@ export const findSupplierByName = async (name: string, excludeSupplierId?: numbe
   return rows[0] ? mapSupplierRow(rows[0]) : null;
 };
 
-export const createSupplier = async (fields: CreateSupplierFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createSupplier = async (
+  fields: CreateSupplierFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO suppliers (name, phone, address)
@@ -184,7 +199,11 @@ export const createSupplier = async (fields: CreateSupplierFields, connection: P
   return Number(result.insertId);
 };
 
-export const updateSupplierById = async (id: number, fields: UpdateSupplierFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updateSupplierById = async (
+  id: number,
+  fields: UpdateSupplierFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -220,7 +239,10 @@ export const updateSupplierById = async (id: number, fields: UpdateSupplierField
   return result.affectedRows;
 };
 
-export const deleteSupplierById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteSupplierById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM suppliers WHERE id = ?',

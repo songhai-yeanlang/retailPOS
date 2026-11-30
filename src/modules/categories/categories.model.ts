@@ -1,5 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface CategoryRow extends RowDataPacket {
   id: number;
@@ -28,7 +30,7 @@ export interface FindCategoriesFilters {
   limit: number;
   search?: string;
   sortBy: CategorySortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindCategoriesResult {
@@ -61,10 +63,6 @@ const SORT_COLUMN_MAP: Record<CategorySortField, string> = {
   productCount: 'product_count',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapCategoryRow = (row: CategoryRow): CategoryRecord => ({
   id: Number(row.id),
   name: row.name,
@@ -73,7 +71,10 @@ const mapCategoryRow = (row: CategoryRow): CategoryRecord => ({
   createdAt: row.created_at,
 });
 
-export const findCategories = async (filters: FindCategoriesFilters, connection: PoolConnection | null = null): Promise<FindCategoriesResult> => {
+export const findCategories = async (
+  filters: FindCategoriesFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindCategoriesResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -87,7 +88,8 @@ export const findCategories = async (filters: FindCategoriesFilters, connection:
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 'c.created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 'c.id' ? `c.id ${orderDirection}` : `${sortColumn} ${orderDirection}, c.id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 'c.id' ? `c.id ${orderDirection}` : `${sortColumn} ${orderDirection}, c.id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
 
   const [countRows] = await db.query<CountRow[]>(
@@ -117,7 +119,10 @@ export const findCategories = async (filters: FindCategoriesFilters, connection:
   };
 };
 
-export const findCategoryById = async (id: number, connection: PoolConnection | null = null): Promise<CategoryRecord | null> => {
+export const findCategoryById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<CategoryRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<CategoryRow[]>(
     `SELECT ${CATEGORY_SELECT_COLUMNS}
@@ -130,7 +135,10 @@ export const findCategoryById = async (id: number, connection: PoolConnection | 
   return rows[0] ? mapCategoryRow(rows[0]) : null;
 };
 
-export const findCategoryByIdForUpdate = async (id: number, connection: PoolConnection): Promise<CategoryRecord | null> => {
+export const findCategoryByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<CategoryRecord | null> => {
   const [rows] = await connection.query<CategoryRow[]>(
     `SELECT id, name, description, created_at
      FROM categories
@@ -143,7 +151,11 @@ export const findCategoryByIdForUpdate = async (id: number, connection: PoolConn
   return rows[0] ? mapCategoryRow(rows[0]) : null;
 };
 
-export const findCategoryByName = async (name: string, excludeCategoryId?: number, connection: PoolConnection | null = null): Promise<CategoryRecord | null> => {
+export const findCategoryByName = async (
+  name: string,
+  excludeCategoryId?: number,
+  connection: PoolConnection | null = null,
+): Promise<CategoryRecord | null> => {
   const db = getExecutor(connection);
   if (excludeCategoryId !== undefined) {
     const [rows] = await db.query<CategoryRow[]>(
@@ -167,7 +179,10 @@ export const findCategoryByName = async (name: string, excludeCategoryId?: numbe
   return rows[0] ? mapCategoryRow(rows[0]) : null;
 };
 
-export const createCategory = async (fields: CreateCategoryFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createCategory = async (
+  fields: CreateCategoryFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO categories (name, description)
@@ -178,7 +193,11 @@ export const createCategory = async (fields: CreateCategoryFields, connection: P
   return Number(result.insertId);
 };
 
-export const updateCategoryById = async (id: number, fields: UpdateCategoryFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updateCategoryById = async (
+  id: number,
+  fields: UpdateCategoryFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -209,7 +228,10 @@ export const updateCategoryById = async (id: number, fields: UpdateCategoryField
   return result.affectedRows;
 };
 
-export const deleteCategoryById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteCategoryById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM categories WHERE id = ?',

@@ -1,18 +1,13 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import customersService from './customers.service';
 import type {
   AdjustCustomerPointsInput,
   CreateCustomerInput,
   ListCustomersQuery,
-  RequestMetadata,
   UpdateCustomerInput,
 } from './customers.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const listCustomers = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

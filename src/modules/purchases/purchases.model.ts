@@ -1,5 +1,6 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 export type PurchaseStatus = 'received' | 'pending' | 'cancelled';
 export type PurchaseSortField = 'id' | 'purchaseDate' | 'totalAmount' | 'status';
@@ -163,10 +164,6 @@ const SORT_COLUMN_MAP: Record<PurchaseSortField, string> = {
   purchaseDate: 'pu.purchase_date',
   totalAmount: 'pu.total_amount',
   status: 'pu.status',
-};
-
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
 };
 
 const mapPurchaseRow = (row: PurchaseRow): PurchaseRecord => ({

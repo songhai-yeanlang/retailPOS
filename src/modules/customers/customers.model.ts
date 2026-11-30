@@ -1,5 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface CustomerRow extends RowDataPacket {
   id: number;
@@ -35,7 +37,7 @@ export interface FindCustomersFilters {
   minPoints?: number;
   search?: string;
   sortBy: CustomerSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindCustomersResult {
@@ -76,10 +78,6 @@ const SORT_COLUMN_MAP: Record<CustomerSortField, string> = {
   totalSpent: 'total_spent',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapCustomerRow = (row: CustomerRow): CustomerRecord => ({
   id: Number(row.id),
   name: row.name,
@@ -91,7 +89,10 @@ const mapCustomerRow = (row: CustomerRow): CustomerRecord => ({
   createdAt: row.created_at,
 });
 
-export const findCustomers = async (filters: FindCustomersFilters, connection: PoolConnection | null = null): Promise<FindCustomersResult> => {
+export const findCustomers = async (
+  filters: FindCustomersFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindCustomersResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -110,7 +111,8 @@ export const findCustomers = async (filters: FindCustomersFilters, connection: P
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 'c.created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 'c.id' ? `c.id ${orderDirection}` : `${sortColumn} ${orderDirection}, c.id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 'c.id' ? `c.id ${orderDirection}` : `${sortColumn} ${orderDirection}, c.id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
 
   const [countRows] = await db.query<CountRow[]>(
@@ -140,7 +142,10 @@ export const findCustomers = async (filters: FindCustomersFilters, connection: P
   };
 };
 
-export const findCustomerById = async (id: number, connection: PoolConnection | null = null): Promise<CustomerRecord | null> => {
+export const findCustomerById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<CustomerRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<CustomerRow[]>(
     `SELECT ${CUSTOMER_SELECT_COLUMNS}
@@ -153,7 +158,10 @@ export const findCustomerById = async (id: number, connection: PoolConnection | 
   return rows[0] ? mapCustomerRow(rows[0]) : null;
 };
 
-export const findCustomerByIdForUpdate = async (id: number, connection: PoolConnection): Promise<CustomerRecord | null> => {
+export const findCustomerByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<CustomerRecord | null> => {
   const [rows] = await connection.query<CustomerRow[]>(
     `SELECT id, name, phone, address, points, created_at
      FROM customers
@@ -166,7 +174,11 @@ export const findCustomerByIdForUpdate = async (id: number, connection: PoolConn
   return rows[0] ? mapCustomerRow(rows[0]) : null;
 };
 
-export const findCustomerByPhone = async (phone: string, excludeCustomerId?: number, connection: PoolConnection | null = null): Promise<CustomerRecord | null> => {
+export const findCustomerByPhone = async (
+  phone: string,
+  excludeCustomerId?: number,
+  connection: PoolConnection | null = null,
+): Promise<CustomerRecord | null> => {
   const db = getExecutor(connection);
   if (excludeCustomerId !== undefined) {
     const [rows] = await db.query<CustomerRow[]>(
@@ -190,7 +202,10 @@ export const findCustomerByPhone = async (phone: string, excludeCustomerId?: num
   return rows[0] ? mapCustomerRow(rows[0]) : null;
 };
 
-export const createCustomer = async (fields: CreateCustomerFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createCustomer = async (
+  fields: CreateCustomerFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO customers (name, phone, address, points)
@@ -201,7 +216,11 @@ export const createCustomer = async (fields: CreateCustomerFields, connection: P
   return Number(result.insertId);
 };
 
-export const updateCustomerById = async (id: number, fields: UpdateCustomerFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updateCustomerById = async (
+  id: number,
+  fields: UpdateCustomerFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -237,7 +256,11 @@ export const updateCustomerById = async (id: number, fields: UpdateCustomerField
   return result.affectedRows;
 };
 
-export const updateCustomerPointsById = async (id: number, points: number, connection: PoolConnection | null = null): Promise<number> => {
+export const updateCustomerPointsById = async (
+  id: number,
+  points: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE customers
@@ -249,7 +272,10 @@ export const updateCustomerPointsById = async (id: number, points: number, conne
   return result.affectedRows;
 };
 
-export const deleteCustomerById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteCustomerById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM customers WHERE id = ?',

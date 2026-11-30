@@ -1,16 +1,11 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import settingsService from './settings.service';
 import type {
-  RequestMetadata,
   UpdateExchangeRateInput,
   UpdateSettingsInput,
 } from './settings.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const getSettings = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

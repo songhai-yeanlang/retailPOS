@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { idParamField } from '../../utils/validation.util';
 
 const MAX_POINTS_VALUE = 100000000;
 
@@ -30,12 +31,7 @@ export const listCustomersSchema: ValidationSchema = {
 
 export const customerIdParamSchema: ValidationSchema = {
   params: Joi.object({
-    id: Joi.number().integer().positive().required().messages({
-      'number.base': 'Customer ID must be a valid number',
-      'number.integer': 'Customer ID must be an integer',
-      'number.positive': 'Customer ID must be a positive integer',
-      'any.required': 'Customer ID is required',
-    }),
+    id: idParamField('Customer ID'),
   }),
 };
 

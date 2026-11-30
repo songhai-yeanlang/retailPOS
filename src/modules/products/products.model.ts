@@ -1,5 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface ProductRow extends RowDataPacket {
   id: number;
@@ -57,7 +59,7 @@ export interface FindProductsFilters {
   outOfStock?: boolean;
   search?: string;
   sortBy: ProductSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindProductsResult {
@@ -133,10 +135,6 @@ const SORT_COLUMN_MAP: Record<ProductSortField, string> = {
   createdAt: 'p.created_at',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapProductRow = (row: ProductRow): ProductRecord => {
   const stockQty = Number(row.stock_qty);
   const alertQty = Number(row.alert_qty);
@@ -166,7 +164,10 @@ const mapProductRow = (row: ProductRow): ProductRecord => {
   };
 };
 
-export const findProducts = async (filters: FindProductsFilters, connection: PoolConnection | null = null): Promise<FindProductsResult> => {
+export const findProducts = async (
+  filters: FindProductsFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindProductsResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -198,7 +199,8 @@ export const findProducts = async (filters: FindProductsFilters, connection: Poo
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 'p.created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 'p.id' ? `p.id ${orderDirection}` : `${sortColumn} ${orderDirection}, p.id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 'p.id' ? `p.id ${orderDirection}` : `${sortColumn} ${orderDirection}, p.id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
   const countJoinClause = filters.search ? 'LEFT JOIN categories c ON p.category_id = c.id' : '';
 
@@ -231,7 +233,10 @@ export const findProducts = async (filters: FindProductsFilters, connection: Poo
   };
 };
 
-export const findProductById = async (id: number, connection: PoolConnection | null = null): Promise<ProductRecord | null> => {
+export const findProductById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<ProductRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<ProductRow[]>(
     `SELECT ${PRODUCT_SELECT_COLUMNS}
@@ -245,7 +250,10 @@ export const findProductById = async (id: number, connection: PoolConnection | n
   return rows[0] ? mapProductRow(rows[0]) : null;
 };
 
-export const findProductByIdForUpdate = async (id: number, connection: PoolConnection): Promise<ProductRecord | null> => {
+export const findProductByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<ProductRecord | null> => {
   const [rows] = await connection.query<ProductRow[]>(
     `SELECT ${PRODUCT_BASE_COLUMNS}
      FROM products
@@ -258,7 +266,11 @@ export const findProductByIdForUpdate = async (id: number, connection: PoolConne
   return rows[0] ? mapProductRow(rows[0]) : null;
 };
 
-export const findProductByBarcode = async (barcode: string, excludeProductId?: number, connection: PoolConnection | null = null): Promise<ProductRecord | null> => {
+export const findProductByBarcode = async (
+  barcode: string,
+  excludeProductId?: number,
+  connection: PoolConnection | null = null,
+): Promise<ProductRecord | null> => {
   const db = getExecutor(connection);
   if (excludeProductId !== undefined) {
     const [rows] = await db.query<ProductRow[]>(
@@ -283,7 +295,10 @@ export const findProductByBarcode = async (barcode: string, excludeProductId?: n
   return rows[0] ? mapProductRow(rows[0]) : null;
 };
 
-export const createProduct = async (fields: CreateProductFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createProduct = async (
+  fields: CreateProductFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO products
@@ -306,7 +321,11 @@ export const createProduct = async (fields: CreateProductFields, connection: Poo
   return Number(result.insertId);
 };
 
-export const updateProductById = async (id: number, fields: UpdateProductFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updateProductById = async (
+  id: number,
+  fields: UpdateProductFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -372,7 +391,11 @@ export const updateProductById = async (id: number, fields: UpdateProductFields,
   return result.affectedRows;
 };
 
-export const updateProductStatusById = async (id: number, isActive: boolean, connection: PoolConnection | null = null): Promise<number> => {
+export const updateProductStatusById = async (
+  id: number,
+  isActive: boolean,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE products
@@ -384,7 +407,11 @@ export const updateProductStatusById = async (id: number, isActive: boolean, con
   return result.affectedRows;
 };
 
-export const updateProductStockById = async (id: number, stockQty: number, connection: PoolConnection | null = null): Promise<number> => {
+export const updateProductStockById = async (
+  id: number,
+  stockQty: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE products
@@ -396,7 +423,12 @@ export const updateProductStockById = async (id: number, stockQty: number, conne
   return result.affectedRows;
 };
 
-export const updateProductStockAndCostById = async (id: number, stockQty: number, costPrice: number, connection: PoolConnection | null = null): Promise<number> => {
+export const updateProductStockAndCostById = async (
+  id: number,
+  stockQty: number,
+  costPrice: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE products
@@ -408,7 +440,10 @@ export const updateProductStockAndCostById = async (id: number, stockQty: number
   return result.affectedRows;
 };
 
-export const deleteProductById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteProductById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM products WHERE id = ?',
