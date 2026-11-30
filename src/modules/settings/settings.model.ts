@@ -96,9 +96,9 @@ export const findSettingsById = async (id: number, connection: PoolConnection | 
 
 export const createSettings = async (input: CreateSettingsInput, connection: PoolConnection | null = null): Promise<number> => {
   const db = getExecutor(connection);
-  const [result] = await db.execute<ResultSetHeader>(
-    `INSERT INTO settings (shop_name, phone, address, exchange_rate, receipt_footer)
-     VALUES (?, ?, ?, ?, ?)`,
+  await db.execute<ResultSetHeader>(
+    `INSERT INTO settings (id, shop_name, phone, address, exchange_rate, receipt_footer)
+     VALUES (1, ?, ?, ?, ?, ?)`,
     [
       input.shopName,
       input.phone,
@@ -108,7 +108,7 @@ export const createSettings = async (input: CreateSettingsInput, connection: Poo
     ],
   );
 
-  return Number(result.insertId);
+  return 1;
 };
 
 export const updateSettingsById = async (id: number, fields: UpdateSettingsFields, connection: PoolConnection | null = null): Promise<number> => {

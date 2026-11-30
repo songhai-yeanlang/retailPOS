@@ -3,12 +3,12 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import usersController from './users.controller';
 import {
-    adminResetPasswordSchema,
-    createUserSchema,
-    listUsersSchema,
-    updateUserSchema,
-    updateUserStatusSchema,
-    userIdParamSchema,
+  adminResetPasswordSchema,
+  createUserSchema,
+  listUsersSchema,
+  updateUserSchema,
+  updateUserStatusSchema,
+  userIdParamSchema,
 } from './users.validation';
 
 const router = Router();

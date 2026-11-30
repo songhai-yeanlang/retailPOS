@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { booleanField } from '../../utils/validation.util';
 
 const passwordField = Joi.string().min(6).max(100).required().messages({
   'string.empty': 'Password is required',
@@ -24,8 +25,10 @@ export const loginSchema: ValidationSchema = {
 
 export const refreshTokenSchema: ValidationSchema = {
   body: Joi.object({
-    refreshToken: Joi.string().trim().min(10).required().messages({
+    refreshToken: Joi.string().trim().min(10).max(1000).required().messages({
       'string.empty': 'Refresh token is required',
+      'string.min': 'Invalid refresh token',
+      'string.max': 'Invalid refresh token',
       'any.required': 'Refresh token is required',
     }),
   }),
@@ -33,9 +36,40 @@ export const refreshTokenSchema: ValidationSchema = {
 
 export const logoutSchema: ValidationSchema = {
   body: Joi.object({
-    refreshToken: Joi.string().trim().min(10).optional(),
-    allDevices: Joi.boolean().optional().default(false),
+    allDevices: booleanField().optional().default(false),
+    refreshToken: Joi.string()
+      .trim()
+      .min(10)
+      .max(1000)
+      .when('allDevices', {
+        is: true,
+        then: Joi.optional(),
+        otherwise: Joi.required(),
+      })
+      .messages({
+        'string.empty': 'Refresh token is required when logging out a single device',
+        'string.min': 'Invalid refresh token',
+        'string.max': 'Invalid refresh token',
+        'any.required': 'Refresh token is required when logging out a single device',
+      }),
   }),
+};
+
+export const updateProfileSchema: ValidationSchema = {
+  body: Joi.object({
+    fullName: Joi.string().trim().min(1).max(100).optional().messages({
+      'string.empty': 'Full name cannot be empty',
+      'string.max': 'Full name must not exceed 100 characters',
+    }),
+    email: Joi.string().trim().lowercase().email().max(100).allow('', null).optional().messages({
+      'string.email': 'Email must be a valid email address',
+      'string.max': 'Email must not exceed 100 characters',
+    }),
+  })
+    .min(1)
+    .messages({
+      'object.min': 'At least one profile field must be provided',
+    }),
 };
 
 export const changePasswordSchema: ValidationSchema = {
@@ -97,6 +131,7 @@ export const authValidation = {
   loginSchema,
   refreshTokenSchema,
   logoutSchema,
+  updateProfileSchema,
   changePasswordSchema,
   forgotPasswordSchema,
   verifyOtpSchema,

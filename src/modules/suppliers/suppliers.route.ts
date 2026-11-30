@@ -3,10 +3,10 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import suppliersController from './suppliers.controller';
 import {
-    createSupplierSchema,
-    listSuppliersSchema,
-    supplierIdParamSchema,
-    updateSupplierSchema,
+  createSupplierSchema,
+  listSuppliersSchema,
+  supplierIdParamSchema,
+  updateSupplierSchema,
 } from './suppliers.validation';
 
 const router = Router();

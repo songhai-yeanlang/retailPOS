@@ -1,5 +1,8 @@
-import ApiError from '../../utils/api-error';
-import settingsModel from '../settings/settings.model';
+import type { UserRole } from '../../types/auth.types';
+import type { PaymentMethodType, SortOrder } from '../../types/common.types';
+import { resolveDateRange } from '../../utils/date.util';
+import { round2, toCents } from '../../utils/money.util';
+import settingsService from '../settings/settings.service';
 import reportsModel from './reports.model';
 import type {
   InventoryByCategoryRecord,
@@ -11,11 +14,6 @@ import type {
   TopProductRecord,
   TopProductsSortField,
 } from './reports.model';
-import type { UserRole } from '../../types/auth.types';
-import type { PaymentMethodType } from '../payments/payments.model';
-
-const DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
-const DEFAULT_EXCHANGE_RATE = 4100;
 
 export interface DateRangeQuery {
   startDate?: string;
@@ -33,7 +31,7 @@ export interface TopProductsQuery extends DateRangeQuery {
   categoryId?: number;
   limit: number;
   sortBy: TopProductsSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface InventoryReportQuery {
@@ -195,73 +193,13 @@ export interface PurchasesSummaryReportResult {
   bySupplier: PurchasesBySupplierRecord[];
 }
 
-interface ParsedDateBoundary {
-  sqlValue: Date | string;
-  timestampMs: number;
-}
-
-const toCents = (amount: number): number => {
-  if (!Number.isFinite(amount) || amount === 0) {
-    return 0;
-  }
-  const sign = amount < 0 ? -1 : 1;
-  const cents = sign * Math.round((Math.abs(amount) + Number.EPSILON) * 100);
-  return cents === 0 ? 0 : cents;
-};
-
-const round2 = (value: number): number => {
-  if (!Number.isFinite(value) || value === 0) {
-    return 0;
-  }
-  const sign = value < 0 ? -1 : 1;
-  const rounded = (sign * Math.round((Math.abs(value) + Number.EPSILON) * 100)) / 100;
-  return rounded === 0 ? 0 : rounded;
-};
-
-const parseDateBoundary = (rawDate: string, boundary: 'start' | 'end'): ParsedDateBoundary => {
-  const dateOnlyMatch = DATE_ONLY_REGEX.exec(rawDate);
-  if (dateOnlyMatch) {
-    const year = Number(dateOnlyMatch[1]);
-    const month = Number(dateOnlyMatch[2]);
-    const day = Number(dateOnlyMatch[3]);
-    const timeSuffix = boundary === 'start' ? '00:00:00' : '23:59:59';
-    const parsed =
-      boundary === 'start'
-        ? new Date(year, month - 1, day, 0, 0, 0, 0)
-        : new Date(year, month - 1, day, 23, 59, 59, 999);
-
-    if (Number.isNaN(parsed.getTime())) {
-      throw ApiError.badRequest(`Invalid ${boundary}Date value`);
-    }
-
-    return {
-      sqlValue: `${rawDate} ${timeSuffix}`,
-      timestampMs: parsed.getTime(),
-    };
-  }
-
-  const parsed = new Date(rawDate);
-  if (Number.isNaN(parsed.getTime())) {
-    throw ApiError.badRequest(`Invalid ${boundary}Date value`);
-  }
-
+const buildReportRange = (
+  query: DateRangeQuery,
+): { sqlStartDate?: Date | string; sqlEndDate?: Date | string; range: ReportDateRange } => {
+  const { sqlStartDate, sqlEndDate } = resolveDateRange(query.startDate, query.endDate);
   return {
-    sqlValue: parsed,
-    timestampMs: parsed.getTime(),
-  };
-};
-
-const resolveDateRange = (query: DateRangeQuery): { sqlStartDate?: Date | string; sqlEndDate?: Date | string; range: ReportDateRange } => {
-  const startBoundary = query.startDate ? parseDateBoundary(query.startDate, 'start') : undefined;
-  const endBoundary = query.endDate ? parseDateBoundary(query.endDate, 'end') : undefined;
-
-  if (startBoundary && endBoundary && startBoundary.timestampMs > endBoundary.timestampMs) {
-    throw ApiError.badRequest('endDate must be greater than or equal to startDate');
-  }
-
-  return {
-    sqlStartDate: startBoundary?.sqlValue,
-    sqlEndDate: endBoundary?.sqlValue,
+    sqlStartDate,
+    sqlEndDate,
     range: {
       startDate: query.startDate ?? null,
       endDate: query.endDate ?? null,
@@ -269,7 +207,11 @@ const resolveDateRange = (query: DateRangeQuery): { sqlStartDate?: Date | string
   };
 };
 
-const computeProfitMetrics = (subtotal: number, discount: number, cost: number): { netSales: number; grossProfit: number; profitMarginPercent: number } => {
+const computeProfitMetrics = (
+  subtotal: number,
+  discount: number,
+  cost: number,
+): { netSales: number; grossProfit: number; profitMarginPercent: number } => {
   const netSalesCents = toCents(subtotal) - toCents(discount);
   const grossProfitCents = netSalesCents - toCents(cost);
   const netSales = netSalesCents / 100;
@@ -280,7 +222,7 @@ const computeProfitMetrics = (subtotal: number, discount: number, cost: number):
 };
 
 export const getDashboardReport = async (query: DateRangeQuery): Promise<DashboardReportResult> => {
-  const { sqlStartDate, sqlEndDate, range } = resolveDateRange(query);
+  const { sqlStartDate, sqlEndDate, range } = buildReportRange(query);
   const dateFilter = { startDate: sqlStartDate, endDate: sqlEndDate };
 
   const [
@@ -291,7 +233,7 @@ export const getDashboardReport = async (query: DateRangeQuery): Promise<Dashboa
     inventorySummary,
     totalCustomers,
     newCustomersInPeriod,
-    settings,
+    exchangeRate,
   ] = await Promise.all([
     reportsModel.getSalesHeaderTotals(dateFilter),
     reportsModel.getCompletedSaleItemsTotals(dateFilter),
@@ -302,7 +244,7 @@ export const getDashboardReport = async (query: DateRangeQuery): Promise<Dashboa
     sqlStartDate !== undefined || sqlEndDate !== undefined
       ? reportsModel.getCustomersCount(dateFilter)
       : Promise.resolve<number | null>(null),
-    settingsModel.findSettings(),
+    settingsService.getEffectiveExchangeRate(),
   ]);
 
   const { netSales, grossProfit, profitMarginPercent } = computeProfitMetrics(
@@ -318,7 +260,7 @@ export const getDashboardReport = async (query: DateRangeQuery): Promise<Dashboa
 
   return {
     range,
-    exchangeRate: settings?.exchangeRate ?? DEFAULT_EXCHANGE_RATE,
+    exchangeRate,
     sales: {
       totalSalesCount: salesHeader.totalSalesCount,
       completedCount: salesHeader.completedCount,
@@ -357,7 +299,7 @@ export const getDashboardReport = async (query: DateRangeQuery): Promise<Dashboa
 };
 
 export const getSalesSummaryReport = async (query: SalesSummaryQuery): Promise<SalesSummaryReportResult> => {
-  const { sqlStartDate, sqlEndDate, range } = resolveDateRange(query);
+  const { sqlStartDate, sqlEndDate, range } = buildReportRange(query);
   const sharedFilters = {
     startDate: sqlStartDate,
     endDate: sqlEndDate,
@@ -417,7 +359,7 @@ export const getSalesSummaryReport = async (query: SalesSummaryQuery): Promise<S
 };
 
 export const getTopProductsReport = async (query: TopProductsQuery): Promise<TopProductsReportResult> => {
-  const { sqlStartDate, sqlEndDate, range } = resolveDateRange(query);
+  const { sqlStartDate, sqlEndDate, range } = buildReportRange(query);
   const rows = await reportsModel.getTopProducts({
     startDate: sqlStartDate,
     endDate: sqlEndDate,
@@ -449,7 +391,7 @@ export const getTopProductsReport = async (query: TopProductsQuery): Promise<Top
 };
 
 export const getPaymentMethodsReport = async (query: DateRangeQuery): Promise<PaymentMethodsReportResult> => {
-  const { sqlStartDate, sqlEndDate, range } = resolveDateRange(query);
+  const { sqlStartDate, sqlEndDate, range } = buildReportRange(query);
   const rows = await reportsModel.getPaymentMethodsReport({
     startDate: sqlStartDate,
     endDate: sqlEndDate,
@@ -488,7 +430,7 @@ export const getPaymentMethodsReport = async (query: DateRangeQuery): Promise<Pa
 };
 
 export const getCashiersReport = async (query: DateRangeQuery): Promise<CashiersReportResult> => {
-  const { sqlStartDate, sqlEndDate, range } = resolveDateRange(query);
+  const { sqlStartDate, sqlEndDate, range } = buildReportRange(query);
   const rows = await reportsModel.getCashierPerformance({
     startDate: sqlStartDate,
     endDate: sqlEndDate,
@@ -553,7 +495,7 @@ export const getInventoryReport = async (query: InventoryReportQuery): Promise<I
 };
 
 export const getPurchasesSummaryReport = async (query: PurchasesSummaryQuery): Promise<PurchasesSummaryReportResult> => {
-  const { sqlStartDate, sqlEndDate, range } = resolveDateRange(query);
+  const { sqlStartDate, sqlEndDate, range } = buildReportRange(query);
   const sharedFilters = {
     startDate: sqlStartDate,
     endDate: sqlEndDate,

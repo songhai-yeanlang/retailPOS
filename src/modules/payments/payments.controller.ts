@@ -1,18 +1,13 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import paymentsService from './payments.service';
 import type {
   CreatePaymentMethodInput,
   ListPaymentMethodsQuery,
-  RequestMetadata,
   UpdatePaymentMethodInput,
   UpdatePaymentMethodStatusInput,
 } from './payments.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const listPaymentMethods = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

@@ -1,5 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface CategoryRow extends RowDataPacket {
   id: number;
@@ -11,6 +13,11 @@ interface CategoryRow extends RowDataPacket {
 
 interface CountRow extends RowDataPacket {
   total: number;
+}
+
+interface CategoryProductCountRow extends RowDataPacket {
+  category_id: number;
+  product_count: number;
 }
 
 export interface CategoryRecord {
@@ -28,7 +35,7 @@ export interface FindCategoriesFilters {
   limit: number;
   search?: string;
   sortBy: CategorySortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindCategoriesResult {
@@ -46,11 +53,10 @@ export interface UpdateCategoryFields {
   description?: string | null;
 }
 
-const CATEGORY_SELECT_COLUMNS = `
+const CATEGORY_BASE_COLUMNS = `
   c.id,
   c.name,
   c.description,
-  (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id) AS product_count,
   c.created_at
 `;
 
@@ -61,10 +67,6 @@ const SORT_COLUMN_MAP: Record<CategorySortField, string> = {
   productCount: 'product_count',
 };
 
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
-};
-
 const mapCategoryRow = (row: CategoryRow): CategoryRecord => ({
   id: Number(row.id),
   name: row.name,
@@ -73,7 +75,10 @@ const mapCategoryRow = (row: CategoryRow): CategoryRecord => ({
   createdAt: row.created_at,
 });
 
-export const findCategories = async (filters: FindCategoriesFilters, connection: PoolConnection | null = null): Promise<FindCategoriesResult> => {
+export const findCategories = async (
+  filters: FindCategoriesFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindCategoriesResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: Array<string | number> = [];
@@ -87,7 +92,8 @@ export const findCategories = async (filters: FindCategoriesFilters, connection:
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const sortColumn = SORT_COLUMN_MAP[filters.sortBy] ?? 'c.created_at';
   const orderDirection = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
-  const orderByClause = sortColumn === 'c.id' ? `c.id ${orderDirection}` : `${sortColumn} ${orderDirection}, c.id ${orderDirection}`;
+  const orderByClause =
+    sortColumn === 'c.id' ? `c.id ${orderDirection}` : `${sortColumn} ${orderDirection}, c.id ${orderDirection}`;
   const offset = (filters.page - 1) * filters.limit;
 
   const [countRows] = await db.query<CountRow[]>(
@@ -102,8 +108,32 @@ export const findCategories = async (filters: FindCategoriesFilters, connection:
     return { items: [], total: 0 };
   }
 
+  if (filters.sortBy === 'productCount') {
+    const [rows] = await db.query<CategoryRow[]>(
+      `SELECT
+         ${CATEGORY_BASE_COLUMNS},
+         COALESCE(pc.product_count, 0) AS product_count
+       FROM categories c
+       LEFT JOIN (
+         SELECT category_id, COUNT(*) AS product_count
+         FROM products
+         WHERE category_id IS NOT NULL
+         GROUP BY category_id
+       ) pc ON pc.category_id = c.id
+       ${whereClause}
+       ORDER BY ${orderByClause}
+       LIMIT ? OFFSET ?`,
+      [...params, filters.limit, offset],
+    );
+
+    return {
+      items: rows.map(mapCategoryRow),
+      total,
+    };
+  }
+
   const [rows] = await db.query<CategoryRow[]>(
-    `SELECT ${CATEGORY_SELECT_COLUMNS}
+    `SELECT ${CATEGORY_BASE_COLUMNS}
      FROM categories c
      ${whereClause}
      ORDER BY ${orderByClause}
@@ -111,26 +141,62 @@ export const findCategories = async (filters: FindCategoriesFilters, connection:
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const ids = rows.map((row) => Number(row.id));
+  const placeholders = ids.map(() => '?').join(', ');
+  const [aggRows] = await db.query<CategoryProductCountRow[]>(
+    `SELECT category_id, COUNT(*) AS product_count
+     FROM products
+     WHERE category_id IN (${placeholders})
+     GROUP BY category_id`,
+    ids,
+  );
+
+  const countByCategoryId = new Map<number, number>();
+  for (const agg of aggRows) {
+    countByCategoryId.set(Number(agg.category_id), Number(agg.product_count ?? 0));
+  }
+
   return {
-    items: rows.map(mapCategoryRow),
+    items: rows.map((row) => ({
+      ...mapCategoryRow(row),
+      productCount: countByCategoryId.get(Number(row.id)) ?? 0,
+    })),
     total,
   };
 };
 
-export const findCategoryById = async (id: number, connection: PoolConnection | null = null): Promise<CategoryRecord | null> => {
+export const findCategoryById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<CategoryRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<CategoryRow[]>(
-    `SELECT ${CATEGORY_SELECT_COLUMNS}
+    `SELECT
+       ${CATEGORY_BASE_COLUMNS},
+       COALESCE(pc.product_count, 0) AS product_count
      FROM categories c
+     LEFT JOIN (
+       SELECT category_id, COUNT(*) AS product_count
+       FROM products
+       WHERE category_id = ?
+       GROUP BY category_id
+     ) pc ON pc.category_id = c.id
      WHERE c.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapCategoryRow(rows[0]) : null;
 };
 
-export const findCategoryByIdForUpdate = async (id: number, connection: PoolConnection): Promise<CategoryRecord | null> => {
+export const findCategoryByIdForUpdate = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<CategoryRecord | null> => {
   const [rows] = await connection.query<CategoryRow[]>(
     `SELECT id, name, description, created_at
      FROM categories
@@ -143,7 +209,11 @@ export const findCategoryByIdForUpdate = async (id: number, connection: PoolConn
   return rows[0] ? mapCategoryRow(rows[0]) : null;
 };
 
-export const findCategoryByName = async (name: string, excludeCategoryId?: number, connection: PoolConnection | null = null): Promise<CategoryRecord | null> => {
+export const findCategoryByName = async (
+  name: string,
+  excludeCategoryId?: number,
+  connection: PoolConnection | null = null,
+): Promise<CategoryRecord | null> => {
   const db = getExecutor(connection);
   if (excludeCategoryId !== undefined) {
     const [rows] = await db.query<CategoryRow[]>(
@@ -167,7 +237,10 @@ export const findCategoryByName = async (name: string, excludeCategoryId?: numbe
   return rows[0] ? mapCategoryRow(rows[0]) : null;
 };
 
-export const createCategory = async (fields: CreateCategoryFields, connection: PoolConnection | null = null): Promise<number> => {
+export const createCategory = async (
+  fields: CreateCategoryFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO categories (name, description)
@@ -178,7 +251,11 @@ export const createCategory = async (fields: CreateCategoryFields, connection: P
   return Number(result.insertId);
 };
 
-export const updateCategoryById = async (id: number, fields: UpdateCategoryFields, connection: PoolConnection | null = null): Promise<number> => {
+export const updateCategoryById = async (
+  id: number,
+  fields: UpdateCategoryFields,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const updates: string[] = [];
   const params: Array<string | number | null> = [];
@@ -209,7 +286,10 @@ export const updateCategoryById = async (id: number, fields: UpdateCategoryField
   return result.affectedRows;
 };
 
-export const deleteCategoryById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteCategoryById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM categories WHERE id = ?',

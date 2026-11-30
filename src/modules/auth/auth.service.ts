@@ -2,24 +2,30 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import type { SignOptions } from 'jsonwebtoken';
-import pool from '../../config/db.config';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
 import env from '../../config/env.config';
+import type { AuthUser } from '../../types/auth.types';
+import type { RequestMetadata } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
 import logger from '../../utils/logger.util';
 import mailer from '../../utils/mailer.util';
-import auditLogsModel from '../audit-logs/audit-logs.model';
+import { isDuplicateEntryError, normalizeNullableEmail } from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
 import authModel from './auth.model';
-import type { AuthUserRecord, PublicAuthUser } from './auth.model';
+import type { AuthUserRecord, PublicAuthUser, UpdateProfileFields } from './auth.model';
 
 const BCRYPT_SALT_ROUNDS = 10;
 const OTP_TTL_MINUTES = 5;
+const OTP_RESEND_COOLDOWN_SECONDS = 60;
+const RESET_TOKEN_REISSUE_COOLDOWN_SECONDS = 120;
 const MAX_OTP_ATTEMPTS = 5;
 const RESET_TOKEN_TTL_MINUTES = 15;
+const DEFAULT_REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60;
+const POSITIVE_INT_STRING_REGEX = /^[1-9]\d*$/;
 
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
+// Precomputed valid bcrypt (cost 10) hash used to equalize login timing when a user does not exist
+const DUMMY_PASSWORD_HASH = '$2b$10$YGPR1PTJLpyVyJz4PerMwOzI5SJee2in6Ti/EXLTYhBFy9wHMcbhu';
 
 export interface LoginInput {
   username: string;
@@ -33,6 +39,11 @@ export interface RefreshTokenInput {
 export interface LogoutInput {
   refreshToken?: string;
   allDevices?: boolean;
+}
+
+export interface UpdateProfileInput {
+  fullName?: string;
+  email?: string | null;
 }
 
 export interface ChangePasswordInput {
@@ -68,8 +79,25 @@ export interface AuthSessionResult {
 interface GeneratedTokenPair {
   accessToken: string;
   refreshToken: string;
-  refreshExpiresAt: Date;
+  refreshTtlSeconds: number;
 }
+
+interface RefreshTokenClaims {
+  userId: number;
+  tokenVersion: number;
+}
+
+type VerifyOtpOutcome =
+  | { ok: true; data: VerifyOtpResult }
+  | { ok: false; error: ApiError };
+
+type RefreshTokenOutcome =
+  | { ok: true; data: AuthSessionResult }
+  | { ok: false; error: ApiError };
+
+type ForgotPasswordTxOutcome =
+  | { shouldSend: false }
+  | { shouldSend: true; otpCode: string; otpHash: string };
 
 const sanitizeUser = (user: AuthUserRecord): PublicAuthUser => ({
   id: user.id,
@@ -98,7 +126,23 @@ const safeEqualHex = (hexA: string, hexB: string): boolean => {
   if (hexA.length !== hexB.length) {
     return false;
   }
-  return crypto.timingSafeEqual(Buffer.from(hexA, 'hex'), Buffer.from(hexB, 'hex'));
+  const bufA = Buffer.from(hexA, 'hex');
+  const bufB = Buffer.from(hexB, 'hex');
+  if (bufA.length === 0 || bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+const parseStrictPositiveInt = (value: unknown): number | null => {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  }
+  if (typeof value === 'string' && POSITIVE_INT_STRING_REGEX.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
 };
 
 const generateTokenPair = (user: AuthUserRecord): GeneratedTokenPair => {
@@ -119,6 +163,7 @@ const generateTokenPair = (user: AuthUserRecord): GeneratedTokenPair => {
     {
       username: user.username,
       role: user.role,
+      tokenVersion: user.tokenVersion,
       type: 'access',
     },
     env.jwt.secret,
@@ -129,6 +174,7 @@ const generateTokenPair = (user: AuthUserRecord): GeneratedTokenPair => {
     {
       username: user.username,
       role: user.role,
+      tokenVersion: user.tokenVersion,
       type: 'refresh',
     },
     env.jwt.refreshSecret,
@@ -136,21 +182,27 @@ const generateTokenPair = (user: AuthUserRecord): GeneratedTokenPair => {
   );
 
   const decodedRefresh = jwt.decode(refreshToken);
-  const expSeconds =
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const refreshTtlSeconds =
     typeof decodedRefresh === 'object' &&
-      decodedRefresh !== null &&
-      typeof decodedRefresh.exp === 'number'
-      ? decodedRefresh.exp
-      : Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
+    decodedRefresh !== null &&
+    typeof decodedRefresh.exp === 'number'
+      ? Math.max(
+          1,
+          typeof decodedRefresh.iat === 'number'
+            ? decodedRefresh.exp - decodedRefresh.iat
+            : decodedRefresh.exp - nowSeconds,
+        )
+      : DEFAULT_REFRESH_TTL_SECONDS;
 
   return {
     accessToken,
     refreshToken,
-    refreshExpiresAt: new Date(expSeconds * 1000),
+    refreshTtlSeconds,
   };
 };
 
-const parseRefreshTokenSubject = (decoded: string | jwt.JwtPayload): number => {
+const parseRefreshTokenClaims = (decoded: string | jwt.JwtPayload): RefreshTokenClaims => {
   if (typeof decoded !== 'object' || decoded === null) {
     throw ApiError.unauthorized('Invalid refresh token');
   }
@@ -159,17 +211,70 @@ const parseRefreshTokenSubject = (decoded: string | jwt.JwtPayload): number => {
     throw ApiError.unauthorized('Invalid refresh token type');
   }
 
-  const userId = Number(decoded.sub);
-  if (!Number.isInteger(userId) || userId <= 0) {
+  const userId = parseStrictPositiveInt(decoded.sub);
+  if (userId === null) {
     throw ApiError.unauthorized('Invalid refresh token payload');
   }
 
-  return userId;
+  const rawTokenVersion = 'tokenVersion' in decoded ? decoded.tokenVersion : undefined;
+  if (
+    typeof rawTokenVersion !== 'number' ||
+    !Number.isSafeInteger(rawTokenVersion) ||
+    rawTokenVersion < 0
+  ) {
+    throw ApiError.unauthorized('Invalid refresh token payload');
+  }
+
+  return { userId, tokenVersion: rawTokenVersion };
+};
+
+export const getAuthenticatedSessionUser = async (
+  userId: number,
+  tokenVersion: number,
+): Promise<AuthUser> => {
+  const user = await authModel.findSessionUserById(userId);
+  if (!user) {
+    throw ApiError.unauthorized('User account no longer exists');
+  }
+
+  if (!user.isActive) {
+    throw ApiError.forbidden('User account is deactivated');
+  }
+
+  if (user.tokenVersion !== tokenVersion) {
+    throw ApiError.unauthorized('Authentication token has been revoked');
+  }
+
+  return {
+    id: user.id,
+    fullName: user.fullName,
+    username: user.username,
+    email: user.email,
+    role: user.role,
+  };
+};
+
+export const revokeAllUserSessions = async (
+  userId: number,
+  connection: PoolConnection | null = null,
+): Promise<void> => {
+  await authModel.incrementUserTokenVersion(userId, connection);
+  await authModel.deleteAllUserRefreshTokens(userId, connection);
+  await authModel.deleteUserPasswordReset(userId, connection);
+};
+
+export const clearUserPasswordReset = async (
+  userId: number,
+  connection: PoolConnection | null = null,
+): Promise<void> => {
+  await authModel.deleteUserPasswordReset(userId, connection);
 };
 
 export const login = async (input: LoginInput, meta: RequestMetadata): Promise<AuthSessionResult> => {
   const user = await authModel.findUserByIdentifier(input.username);
   if (!user) {
+    // Run a dummy bcrypt comparison to prevent username/email timing enumeration
+    await bcrypt.compare(input.password, DUMMY_PASSWORD_HASH);
     throw ApiError.unauthorized('Invalid username or password');
   }
 
@@ -182,49 +287,51 @@ export const login = async (input: LoginInput, meta: RequestMetadata): Promise<A
     throw ApiError.forbidden('User account is deactivated');
   }
 
-  const { accessToken, refreshToken, refreshExpiresAt } = generateTokenPair(user);
+  return withTransaction(async (connection) => {
+    const lockedUser = await authModel.findUserByIdForUpdate(user.id, connection);
+    if (!lockedUser || lockedUser.password !== user.password) {
+      throw ApiError.unauthorized('Invalid username or password');
+    }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
+    if (!lockedUser.isActive) {
+      throw ApiError.forbidden('User account is deactivated');
+    }
 
-    await authModel.deleteExpiredUserRefreshTokens(user.id, connection);
-    await authModel.deleteUserPasswordReset(user.id, connection);
+    const { accessToken, refreshToken, refreshTtlSeconds } = generateTokenPair(lockedUser);
+
+    await authModel.deleteExpiredUserRefreshTokens(lockedUser.id, connection);
+    await authModel.deleteUserPasswordReset(lockedUser.id, connection);
     await authModel.createRefreshToken(
-      user.id,
+      lockedUser.id,
       hashToken(refreshToken),
-      refreshExpiresAt,
+      refreshTtlSeconds,
       connection,
     );
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
-        userId: user.id,
+        userId: lockedUser.id,
         action: 'LOGIN',
         tableName: 'users',
-        recordId: user.id,
+        recordId: lockedUser.id,
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
       connection,
     );
 
-    await connection.commit();
-
     return {
-      user: sanitizeUser(user),
+      user: sanitizeUser(lockedUser),
       accessToken,
       refreshToken,
     };
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const refreshTokens = async (input: RefreshTokenInput): Promise<AuthSessionResult> => {
+export const refreshTokens = async (
+  input: RefreshTokenInput,
+  meta?: RequestMetadata,
+): Promise<AuthSessionResult> => {
   let decoded: string | jwt.JwtPayload;
   try {
     decoded = jwt.verify(input.refreshToken, env.jwt.refreshSecret, {
@@ -237,99 +344,110 @@ export const refreshTokens = async (input: RefreshTokenInput): Promise<AuthSessi
     throw ApiError.unauthorized('Invalid refresh token');
   }
 
-  const tokenUserId = parseRefreshTokenSubject(decoded);
+  const { userId: tokenUserId, tokenVersion } = parseRefreshTokenClaims(decoded);
   const hashedIncomingToken = hashToken(input.refreshToken);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
+  const outcome = await withTransaction<RefreshTokenOutcome>(async (connection) => {
+    const user = await authModel.findUserByIdForUpdate(tokenUserId, connection);
+    if (!user) {
+      return { ok: false, error: ApiError.unauthorized('User account no longer exists') };
+    }
+
+    if (!user.isActive) {
+      return { ok: false, error: ApiError.forbidden('User account is deactivated') };
+    }
 
     const storedToken = await authModel.findValidRefreshToken(
       hashedIncomingToken,
       connection,
     );
-    if (!storedToken || storedToken.userId !== tokenUserId) {
-      throw ApiError.unauthorized('Refresh token is invalid or has been revoked');
+    if (!storedToken || storedToken.userId !== user.id) {
+      logger.warn('Revoked or reused refresh token presented', {
+        userId: tokenUserId,
+        ipAddress: meta?.ipAddress ?? null,
+      });
+      return {
+        ok: false,
+        error: ApiError.unauthorized('Refresh token is invalid or has been revoked'),
+      };
     }
 
-    const user = await authModel.findUserById(storedToken.userId, connection);
-    if (!user) {
-      throw ApiError.unauthorized('User account no longer exists');
+    if (user.tokenVersion !== tokenVersion) {
+      await authModel.deleteRefreshToken(hashedIncomingToken, user.id, connection);
+      return {
+        ok: false,
+        error: ApiError.unauthorized('Refresh token is invalid or has been revoked'),
+      };
     }
 
-    if (!user.isActive) {
-      throw ApiError.forbidden('User account is deactivated');
-    }
-
-    // Rotate refresh token atomically (verify row was actually deleted to prevent concurrent double-redemption)
     const deletedRows = await authModel.deleteRefreshToken(
       hashedIncomingToken,
       user.id,
       connection,
     );
     if (deletedRows === 0) {
-      throw ApiError.unauthorized('Refresh token is invalid or has been revoked');
+      return {
+        ok: false,
+        error: ApiError.unauthorized('Refresh token is invalid or has been revoked'),
+      };
     }
 
     await authModel.deleteExpiredUserRefreshTokens(user.id, connection);
 
-    const { accessToken, refreshToken, refreshExpiresAt } = generateTokenPair(user);
+    const { accessToken, refreshToken, refreshTtlSeconds } = generateTokenPair(user);
     await authModel.createRefreshToken(
       user.id,
       hashToken(refreshToken),
-      refreshExpiresAt,
+      refreshTtlSeconds,
       connection,
     );
 
-    await connection.commit();
-
     return {
-      user: sanitizeUser(user),
-      accessToken,
-      refreshToken,
+      ok: true,
+      data: {
+        user: sanitizeUser(user),
+        accessToken,
+        refreshToken,
+      },
     };
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
+  });
+
+  if (!outcome.ok) {
+    throw outcome.error;
   }
+
+  return outcome.data;
 };
 
 export const logout = async (userId: number, input: LogoutInput, meta: RequestMetadata): Promise<void> => {
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
+  await withTransaction(async (connection) => {
+    const lockedUser = await authModel.findUserByIdForUpdate(userId, connection);
+    if (!lockedUser) {
+      throw ApiError.unauthorized('User account no longer exists');
+    }
 
     if (input.allDevices) {
-      await authModel.deleteAllUserRefreshTokens(userId, connection);
+      await revokeAllUserSessions(lockedUser.id, connection);
     } else if (input.refreshToken) {
       await authModel.deleteRefreshToken(
         hashToken(input.refreshToken),
-        userId,
+        lockedUser.id,
         connection,
       );
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
-        userId,
+        userId: lockedUser.id,
         action: input.allDevices ? 'LOGOUT_ALL' : 'LOGOUT',
         tableName: 'users',
-        recordId: userId,
+        recordId: lockedUser.id,
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const getMe = async (userId: number): Promise<PublicAuthUser> => {
@@ -340,7 +458,89 @@ export const getMe = async (userId: number): Promise<PublicAuthUser> => {
   return sanitizeUser(user);
 };
 
-export const changePassword = async (userId: number, input: ChangePasswordInput, meta: RequestMetadata): Promise<void> => {
+export const updateMe = async (
+  userId: number,
+  input: UpdateProfileInput,
+  meta: RequestMetadata,
+): Promise<PublicAuthUser> => {
+  const normalizedFullName = input.fullName !== undefined ? input.fullName.trim() : undefined;
+  const normalizedEmail = normalizeNullableEmail(input.email);
+
+  if (normalizedFullName !== undefined && normalizedFullName.length === 0) {
+    throw ApiError.badRequest('Full name cannot be empty');
+  }
+
+  return withTransaction(async (connection) => {
+    const existing = await authModel.findUserByIdForUpdate(userId, connection);
+    if (!existing) {
+      throw ApiError.notFound('User account not found');
+    }
+
+    if (!existing.isActive) {
+      throw ApiError.forbidden('User account is deactivated');
+    }
+
+    const fieldsToUpdate: UpdateProfileFields = {};
+
+    if (normalizedFullName !== undefined && normalizedFullName !== existing.fullName) {
+      fieldsToUpdate.fullName = normalizedFullName;
+    }
+
+    if (normalizedEmail !== undefined && normalizedEmail !== existing.email) {
+      if (normalizedEmail !== null) {
+        const duplicateEmail = await authModel.findUserByEmail(normalizedEmail, connection, existing.id);
+        if (duplicateEmail) {
+          throw ApiError.conflict('Email already exists');
+        }
+      }
+      fieldsToUpdate.email = normalizedEmail;
+    }
+
+    if (Object.keys(fieldsToUpdate).length === 0) {
+      return sanitizeUser(existing);
+    }
+
+    try {
+      await authModel.updateUserProfileById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Email already exists');
+      }
+      throw error;
+    }
+
+    if (fieldsToUpdate.email !== undefined) {
+      await authModel.deleteUserPasswordReset(existing.id, connection);
+    }
+
+    const updated = await authModel.findUserById(existing.id, connection);
+    if (!updated) {
+      throw ApiError.internal('Failed to retrieve updated profile');
+    }
+
+    await auditLogsService.recordAuditLog(
+      {
+        userId: existing.id,
+        action: 'UPDATE_PROFILE',
+        tableName: 'users',
+        recordId: updated.id,
+        oldValues: { fullName: existing.fullName, email: existing.email },
+        newValues: { fullName: updated.fullName, email: updated.email },
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      },
+      connection,
+    );
+
+    return sanitizeUser(updated);
+  });
+};
+
+export const changePassword = async (
+  userId: number,
+  input: ChangePasswordInput,
+  meta: RequestMetadata,
+): Promise<void> => {
   const user = await authModel.findUserById(userId);
   if (!user) {
     throw ApiError.notFound('User account not found');
@@ -361,67 +561,106 @@ export const changePassword = async (userId: number, input: ChangePasswordInput,
 
   const newPasswordHash = await bcrypt.hash(input.newPassword, BCRYPT_SALT_ROUNDS);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
+  await withTransaction(async (connection) => {
+    const lockedUser = await authModel.findUserByIdForUpdate(userId, connection);
+    if (!lockedUser) {
+      throw ApiError.notFound('User account not found');
+    }
 
-    await authModel.updateUserPassword(userId, newPasswordHash, connection);
-    await authModel.deleteAllUserRefreshTokens(userId, connection);
-    await authModel.deleteUserPasswordReset(userId, connection);
+    if (!lockedUser.isActive) {
+      throw ApiError.forbidden('User account is deactivated');
+    }
 
-    await auditLogsModel.createAuditLog(
+    if (lockedUser.password !== user.password) {
+      throw ApiError.unauthorized('Session is no longer valid. Please log in again.');
+    }
+
+    await authModel.updateUserPassword(lockedUser.id, newPasswordHash, connection);
+    await revokeAllUserSessions(lockedUser.id, connection);
+
+    await auditLogsService.recordAuditLog(
       {
-        userId,
+        userId: lockedUser.id,
         action: 'CHANGE_PASSWORD',
         tableName: 'users',
-        recordId: userId,
+        recordId: lockedUser.id,
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const forgotPassword = async (input: ForgotPasswordInput, meta: RequestMetadata): Promise<void> => {
+  // Check mailer readiness before looking up the user to prevent email enumeration via 500/503 responses
+  if (!mailer.isMailConfigured()) {
+    throw ApiError.serviceUnavailable('Password reset email service is not configured');
+  }
+
   await authModel.deleteExpiredPasswordResets();
 
   const user = await authModel.findUserByEmail(input.email.toLowerCase());
   if (!user || !user.isActive || !user.email) {
-    // Allow request to succeed silently without sending OTP when email is unregistered or inactive
     return;
   }
 
-  const otpCode = generateOtpCode();
-  const otpHash = hashOtpForUser(user.id, otpCode);
+  const txOutcome = await withTransaction<ForgotPasswordTxOutcome>(async (connection) => {
+    // Lock the parent user row first to serialize concurrent reset requests and avoid InnoDB gap-lock deadlocks
+    const lockedUser = await authModel.findUserByIdForUpdate(user.id, connection);
+    if (!lockedUser || !lockedUser.isActive || !lockedUser.email || lockedUser.email !== user.email) {
+      return { shouldSend: false };
+    }
 
-  await authModel.upsertPasswordResetOtp(user.id, otpHash, OTP_TTL_MINUTES);
+    const existingReset = await authModel.findPasswordResetByUserIdForUpdate(lockedUser.id, connection);
+
+    if (existingReset && existingReset.isUnexpired) {
+      // Protect a freshly verified reset token during a grace window without locking out users for the full TTL
+      if (
+        existingReset.verifiedAt !== null &&
+        existingReset.resetTokenHash !== null &&
+        (existingReset.verifiedAgeSeconds === null ||
+          existingReset.verifiedAgeSeconds < RESET_TOKEN_REISSUE_COOLDOWN_SECONDS)
+      ) {
+        return { shouldSend: false };
+      }
+
+      // Enforce per-email OTP resend cooldown to prevent inbox flooding
+      if (existingReset.verifiedAt === null && existingReset.ageSeconds < OTP_RESEND_COOLDOWN_SECONDS) {
+        return { shouldSend: false };
+      }
+    }
+
+    const otpCode = generateOtpCode();
+    const otpHash = hashOtpForUser(lockedUser.id, otpCode);
+    await authModel.upsertPasswordResetOtp(lockedUser.id, otpHash, OTP_TTL_MINUTES, connection);
+
+    return { shouldSend: true, otpCode, otpHash };
+  });
+
+  if (!txOutcome.shouldSend) {
+    return;
+  }
 
   try {
     await mailer.sendPasswordResetOtpEmail(
       user.email,
       user.fullName,
-      otpCode,
+      txOutcome.otpCode,
       OTP_TTL_MINUTES,
     );
   } catch (error: unknown) {
     try {
-      await authModel.deleteUserPasswordResetIfOtpMatches(user.id, otpHash);
+      await authModel.deleteUserPasswordResetIfOtpMatches(user.id, txOutcome.otpHash);
     } catch (cleanupError: unknown) {
       logger.warn('Failed to clear password reset OTP after SMTP error', cleanupError);
     }
+    // Log internally and return silently so SMTP errors cannot be used as an account enumeration oracle
     logger.error('Failed to send password reset OTP email', error);
-    throw ApiError.internal('Failed to send OTP email. Please try again later.');
+    return;
   }
 
-  await auditLogsModel.createAuditLog({
+  await auditLogsService.recordAuditLog({
     userId: user.id,
     action: 'FORGOT_PASSWORD',
     tableName: 'users',
@@ -433,44 +672,42 @@ export const forgotPassword = async (input: ForgotPasswordInput, meta: RequestMe
 
 export const verifyOtp = async (input: VerifyOtpInput, meta: RequestMetadata): Promise<VerifyOtpResult> => {
   const normalizedEmail = input.email.toLowerCase();
-  const connection = await pool.getConnection();
-  let txFinalized = false;
 
-  try {
-    await connection.beginTransaction();
-
+  const outcome = await withTransaction<VerifyOtpOutcome>(async (connection) => {
     const user = await authModel.findUserByEmail(normalizedEmail, connection);
     if (!user || !user.isActive) {
-      await connection.rollback();
-      txFinalized = true;
-      throw ApiError.badRequest('Invalid or expired OTP code');
+      return { ok: false, error: ApiError.badRequest('Invalid or expired OTP code') };
     }
 
-    const resetRecord = await authModel.findPasswordResetByUserIdForUpdate(user.id, connection);
-    if (!resetRecord || !resetRecord.otpHash || !resetRecord.isUnexpired) {
-      if (resetRecord && !resetRecord.isUnexpired) {
-        await authModel.deleteUserPasswordReset(user.id, connection);
-        await connection.commit();
-      } else {
-        await connection.rollback();
+    const lockedUser = await authModel.findUserByIdForUpdate(user.id, connection);
+    if (!lockedUser || !lockedUser.isActive) {
+      return { ok: false, error: ApiError.badRequest('Invalid or expired OTP code') };
+    }
+
+    const resetRecord = await authModel.findPasswordResetByUserIdForUpdate(lockedUser.id, connection);
+    if (
+      !resetRecord ||
+      !resetRecord.otpHash ||
+      !resetRecord.isUnexpired ||
+      resetRecord.attempts >= MAX_OTP_ATTEMPTS
+    ) {
+      if (resetRecord && (!resetRecord.isUnexpired || resetRecord.attempts >= MAX_OTP_ATTEMPTS)) {
+        await authModel.deleteUserPasswordReset(lockedUser.id, connection);
       }
-      txFinalized = true;
-      throw ApiError.badRequest('Invalid or expired OTP code');
+      return { ok: false, error: ApiError.badRequest('Invalid or expired OTP code') };
     }
 
-    const incomingOtpHash = hashOtpForUser(user.id, input.otp);
+    const incomingOtpHash = hashOtpForUser(lockedUser.id, input.otp);
     const isOtpValid = safeEqualHex(incomingOtpHash, resetRecord.otpHash);
 
     if (!isOtpValid) {
       const nextAttempts = resetRecord.attempts + 1;
       if (nextAttempts >= MAX_OTP_ATTEMPTS) {
-        await authModel.deleteUserPasswordReset(user.id, connection);
+        await authModel.deleteUserPasswordReset(lockedUser.id, connection);
       } else {
         await authModel.incrementPasswordResetAttempts(resetRecord.id, connection);
       }
-      await connection.commit();
-      txFinalized = true;
-      throw ApiError.badRequest('Invalid or expired OTP code');
+      return { ok: false, error: ApiError.badRequest('Invalid or expired OTP code') };
     }
 
     const rawResetToken = crypto.randomBytes(32).toString('hex');
@@ -483,33 +720,32 @@ export const verifyOtp = async (input: VerifyOtpInput, meta: RequestMetadata): P
       connection,
     );
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
-        userId: user.id,
+        userId: lockedUser.id,
         action: 'VERIFY_OTP',
         tableName: 'users',
-        recordId: user.id,
+        recordId: lockedUser.id,
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
       connection,
     );
 
-    await connection.commit();
-    txFinalized = true;
-
     return {
-      resetToken: rawResetToken,
-      expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
+      ok: true,
+      data: {
+        resetToken: rawResetToken,
+        expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
+      },
     };
-  } catch (error: unknown) {
-    if (!txFinalized) {
-      await connection.rollback();
-    }
-    throw error;
-  } finally {
-    connection.release();
+  });
+
+  if (!outcome.ok) {
+    throw outcome.error;
   }
+
+  return outcome.data;
 };
 
 export const resetPassword = async (input: ResetPasswordInput, meta: RequestMetadata): Promise<void> => {
@@ -531,10 +767,7 @@ export const resetPassword = async (input: ResetPasswordInput, meta: RequestMeta
 
   const newPasswordHash = await bcrypt.hash(input.newPassword, BCRYPT_SALT_ROUNDS);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const lockedUser = await authModel.findUserByIdForUpdate(user.id, connection);
     if (!lockedUser) {
       throw ApiError.badRequest('Invalid or expired password reset token');
@@ -554,9 +787,9 @@ export const resetPassword = async (input: ResetPasswordInput, meta: RequestMeta
     }
 
     await authModel.updateUserPassword(lockedUser.id, newPasswordHash, connection);
-    await authModel.deleteAllUserRefreshTokens(lockedUser.id, connection);
+    await revokeAllUserSessions(lockedUser.id, connection);
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: lockedUser.id,
         action: 'RESET_PASSWORD',
@@ -567,21 +800,18 @@ export const resetPassword = async (input: ResetPasswordInput, meta: RequestMeta
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const authService = {
+  getAuthenticatedSessionUser,
+  revokeAllUserSessions,
+  clearUserPasswordReset,
   login,
   refreshTokens,
   logout,
   getMe,
+  updateMe,
   changePassword,
   forgotPassword,
   verifyOtp,

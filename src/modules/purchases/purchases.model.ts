@@ -1,5 +1,6 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 export type PurchaseStatus = 'received' | 'pending' | 'cancelled';
 export type PurchaseSortField = 'id' | 'purchaseDate' | 'totalAmount' | 'status';
@@ -39,6 +40,12 @@ interface PurchaseItemRow extends RowDataPacket {
 
 interface CountRow extends RowDataPacket {
   total: number;
+}
+
+interface PurchaseItemAggRow extends RowDataPacket {
+  purchase_id: number;
+  item_count: number;
+  total_qty: number | string;
 }
 
 export interface PurchaseSupplierSummary {
@@ -134,8 +141,6 @@ const PURCHASE_SELECT_COLUMNS = `
   pu.status,
   pu.note,
   pu.purchase_date,
-  (SELECT COUNT(*) FROM purchase_items pi WHERE pi.purchase_id = pu.id) AS item_count,
-  (SELECT COALESCE(SUM(pi.qty), 0) FROM purchase_items pi WHERE pi.purchase_id = pu.id) AS total_qty,
   s.id AS s_id,
   s.name AS s_name,
   s.phone AS s_phone,
@@ -163,10 +168,6 @@ const SORT_COLUMN_MAP: Record<PurchaseSortField, string> = {
   purchaseDate: 'pu.purchase_date',
   totalAmount: 'pu.total_amount',
   status: 'pu.status',
-};
-
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
 };
 
 const mapPurchaseRow = (row: PurchaseRow): PurchaseRecord => ({
@@ -288,8 +289,40 @@ export const findPurchases = async (filters: FindPurchasesFilters, connection: P
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const purchaseIds = rows.map((row) => Number(row.id));
+  const placeholders = purchaseIds.map(() => '?').join(', ');
+  const [aggRows] = await db.query<PurchaseItemAggRow[]>(
+    `SELECT
+       purchase_id,
+       COUNT(*) AS item_count,
+       COALESCE(SUM(qty), 0) AS total_qty
+     FROM purchase_items
+     WHERE purchase_id IN (${placeholders})
+     GROUP BY purchase_id`,
+    purchaseIds,
+  );
+
+  const statsByPurchaseId = new Map<number, { itemCount: number; totalQty: number }>();
+  for (const agg of aggRows) {
+    statsByPurchaseId.set(Number(agg.purchase_id), {
+      itemCount: Number(agg.item_count ?? 0),
+      totalQty: Number(agg.total_qty ?? 0),
+    });
+  }
+
   return {
-    items: rows.map(mapPurchaseRow),
+    items: rows.map((row) => {
+      const stats = statsByPurchaseId.get(Number(row.id));
+      return {
+        ...mapPurchaseRow(row),
+        itemCount: stats?.itemCount ?? 0,
+        totalQty: stats?.totalQty ?? 0,
+      };
+    }),
     total,
   };
 };
@@ -297,13 +330,25 @@ export const findPurchases = async (filters: FindPurchasesFilters, connection: P
 export const findPurchaseById = async (id: number, connection: PoolConnection | null = null): Promise<PurchaseRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<PurchaseRow[]>(
-    `SELECT ${PURCHASE_SELECT_COLUMNS}
+    `SELECT
+       ${PURCHASE_SELECT_COLUMNS},
+       COALESCE(pi_agg.item_count, 0) AS item_count,
+       COALESCE(pi_agg.total_qty, 0) AS total_qty
      FROM purchases pu
      LEFT JOIN suppliers s ON pu.supplier_id = s.id
      LEFT JOIN users u ON pu.user_id = u.id
+     LEFT JOIN (
+       SELECT
+         purchase_id,
+         COUNT(*) AS item_count,
+         COALESCE(SUM(qty), 0) AS total_qty
+       FROM purchase_items
+       WHERE purchase_id = ?
+       GROUP BY purchase_id
+     ) pi_agg ON pi_agg.purchase_id = pu.id
      WHERE pu.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapPurchaseRow(rows[0]) : null;

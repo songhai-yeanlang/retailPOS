@@ -1,8 +1,11 @@
-import pool from '../../config/db.config';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
+import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import auditLogsModel from '../audit-logs/audit-logs.model';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
 import customersModel from './customers.model';
 import type { CustomerRecord, CustomerSortField, UpdateCustomerFields } from './customers.model';
 
@@ -10,18 +13,13 @@ const MAX_TOTAL_POINTS = 2147483647;
 
 export type PointsAdjustmentAction = 'add' | 'deduct' | 'set';
 
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
-
 export interface ListCustomersQuery {
   page: number;
   limit: number;
   minPoints?: number;
   search?: string;
   sortBy: CustomerSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface PaginatedCustomersResult {
@@ -48,16 +46,6 @@ export interface AdjustCustomerPointsInput {
   reason?: string | null;
 }
 
-const normalizeNullableText = (value: string | null | undefined): string | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value.trim() === '') {
-    return null;
-  }
-  return value.trim();
-};
-
 const toAuditSnapshot = (customer: CustomerRecord): Record<string, unknown> => ({
   name: customer.name,
   phone: customer.phone,
@@ -68,6 +56,47 @@ const toAuditSnapshot = (customer: CustomerRecord): Record<string, unknown> => (
 const assertCanManagePointsOrDelete = (actor: AuthUser, actionLabel: string): void => {
   if (actor.role !== 'owner' && actor.role !== 'manager') {
     throw ApiError.forbidden(`Only owners and managers can ${actionLabel}`);
+  }
+};
+
+export const lockCustomerForCheckout = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<CustomerRecord> => {
+  const customer = await customersModel.findCustomerByIdForUpdate(id, connection);
+  if (!customer) {
+    throw ApiError.badRequest('Selected customer does not exist');
+  }
+  return customer;
+};
+
+export const awardLoyaltyPointsInTx = async (
+  customerId: number,
+  currentPoints: number,
+  earnedPoints: number,
+  connection: PoolConnection,
+): Promise<void> => {
+  if (earnedPoints <= 0) {
+    return;
+  }
+  const nextPoints = Math.min(MAX_TOTAL_POINTS, currentPoints + earnedPoints);
+  if (nextPoints !== currentPoints) {
+    await customersModel.updateCustomerPointsById(customerId, nextPoints, connection);
+  }
+};
+
+export const reverseLoyaltyPointsInTx = async (
+  customerId: number,
+  pointsToReverse: number,
+  connection: PoolConnection,
+): Promise<void> => {
+  if (pointsToReverse <= 0) {
+    return;
+  }
+  const customer = await customersModel.findCustomerByIdForUpdate(customerId, connection);
+  if (customer && customer.points > 0) {
+    const nextPoints = Math.max(0, customer.points - pointsToReverse);
+    await customersModel.updateCustomerPointsById(customer.id, nextPoints, connection);
   }
 };
 
@@ -103,7 +132,11 @@ export const getCustomerById = async (id: number): Promise<CustomerRecord> => {
   return customer;
 };
 
-export const createCustomer = async (actor: AuthUser, input: CreateCustomerInput, meta: RequestMetadata): Promise<CustomerRecord> => {
+export const createCustomer = async (
+  actor: AuthUser,
+  input: CreateCustomerInput,
+  meta: RequestMetadata,
+): Promise<CustomerRecord> => {
   const normalizedName = input.name.trim();
   const normalizedPhone = normalizeNullableText(input.phone) ?? null;
   const normalizedAddress = normalizeNullableText(input.address) ?? null;
@@ -121,10 +154,7 @@ export const createCustomer = async (actor: AuthUser, input: CreateCustomerInput
     assertCanManagePointsOrDelete(actor, 'set initial loyalty points');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     if (normalizedPhone) {
       const duplicatePhone = await customersModel.findCustomerByPhone(normalizedPhone, undefined, connection);
       if (duplicatePhone) {
@@ -132,22 +162,30 @@ export const createCustomer = async (actor: AuthUser, input: CreateCustomerInput
       }
     }
 
-    const customerId = await customersModel.createCustomer(
-      {
-        name: normalizedName,
-        phone: normalizedPhone,
-        address: normalizedAddress,
-        points: initialPoints,
-      },
-      connection,
-    );
+    let customerId: number;
+    try {
+      customerId = await customersModel.createCustomer(
+        {
+          name: normalizedName,
+          phone: normalizedPhone,
+          address: normalizedAddress,
+          points: initialPoints,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Customer phone number already exists');
+      }
+      throw error;
+    }
 
     const created = await customersModel.findCustomerById(customerId, connection);
     if (!created) {
       throw ApiError.internal('Failed to retrieve created customer');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'CREATE_CUSTOMER',
@@ -161,17 +199,16 @@ export const createCustomer = async (actor: AuthUser, input: CreateCustomerInput
       connection,
     );
 
-    await connection.commit();
     return created;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateCustomer = async (actor: AuthUser, id: number, input: UpdateCustomerInput, meta: RequestMetadata): Promise<CustomerRecord> => {
+export const updateCustomer = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateCustomerInput,
+  meta: RequestMetadata,
+): Promise<CustomerRecord> => {
   const normalizedName = input.name !== undefined ? input.name.trim() : undefined;
   const normalizedPhone = normalizeNullableText(input.phone);
   const normalizedAddress = normalizeNullableText(input.address);
@@ -180,10 +217,7 @@ export const updateCustomer = async (actor: AuthUser, id: number, input: UpdateC
     throw ApiError.badRequest('Customer name cannot be empty');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await customersModel.findCustomerByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Customer not found');
@@ -211,18 +245,24 @@ export const updateCustomer = async (actor: AuthUser, id: number, input: UpdateC
 
     if (Object.keys(fieldsToUpdate).length === 0) {
       const current = await customersModel.findCustomerById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
-    await customersModel.updateCustomerById(existing.id, fieldsToUpdate, connection);
+    try {
+      await customersModel.updateCustomerById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Customer phone number already exists');
+      }
+      throw error;
+    }
 
     const updated = await customersModel.findCustomerById(existing.id, connection);
     if (!updated) {
       throw ApiError.internal('Failed to retrieve updated customer');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_CUSTOMER',
@@ -236,17 +276,16 @@ export const updateCustomer = async (actor: AuthUser, id: number, input: UpdateC
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const adjustCustomerPoints = async (actor: AuthUser, id: number, input: AdjustCustomerPointsInput, meta: RequestMetadata): Promise<CustomerRecord> => {
+export const adjustCustomerPoints = async (
+  actor: AuthUser,
+  id: number,
+  input: AdjustCustomerPointsInput,
+  meta: RequestMetadata,
+): Promise<CustomerRecord> => {
   assertCanManagePointsOrDelete(actor, 'adjust customer loyalty points');
 
   if (!Number.isInteger(input.points) || input.points < 0 || input.points > MAX_TOTAL_POINTS) {
@@ -259,10 +298,7 @@ export const adjustCustomerPoints = async (actor: AuthUser, id: number, input: A
 
   const normalizedReason = normalizeNullableText(input.reason) ?? null;
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await customersModel.findCustomerByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Customer not found');
@@ -285,7 +321,6 @@ export const adjustCustomerPoints = async (actor: AuthUser, id: number, input: A
 
     if (nextPoints === existing.points) {
       const current = await customersModel.findCustomerById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
@@ -296,7 +331,7 @@ export const adjustCustomerPoints = async (actor: AuthUser, id: number, input: A
       throw ApiError.internal('Failed to retrieve updated customer');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'ADJUST_CUSTOMER_POINTS',
@@ -315,23 +350,18 @@ export const adjustCustomerPoints = async (actor: AuthUser, id: number, input: A
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const deleteCustomer = async (actor: AuthUser, id: number, meta: RequestMetadata): Promise<void> => {
+export const deleteCustomer = async (
+  actor: AuthUser,
+  id: number,
+  meta: RequestMetadata,
+): Promise<void> => {
   assertCanManagePointsOrDelete(actor, 'delete customers');
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const existing = await customersModel.findCustomerByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Customer not found');
@@ -339,7 +369,7 @@ export const deleteCustomer = async (actor: AuthUser, id: number, meta: RequestM
 
     await customersModel.deleteCustomerById(existing.id, connection);
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'DELETE_CUSTOMER',
@@ -352,17 +382,13 @@ export const deleteCustomer = async (actor: AuthUser, id: number, meta: RequestM
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const customersService = {
+  lockCustomerForCheckout,
+  awardLoyaltyPointsInTx,
+  reverseLoyaltyPointsInTx,
   listCustomers,
   getCustomerById,
   createCustomer,

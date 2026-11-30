@@ -1,9 +1,14 @@
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
 import type { PaginationMeta } from '../../types/api.types';
+import type { AuthUser } from '../../types/auth.types';
+import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
+import { resolveDateRange } from '../../utils/date.util';
 import auditLogsModel from './audit-logs.model';
-import type { AuditLogRecord } from './audit-logs.model';
+import type { AuditLogRecord, CreateAuditLogInput } from './audit-logs.model';
 
-const DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+export type { AuditLogRecord, CreateAuditLogInput };
 
 export interface ListAuditLogsQuery {
   page: number;
@@ -15,7 +20,7 @@ export interface ListAuditLogsQuery {
   startDate?: string;
   endDate?: string;
   search?: string;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface PaginatedAuditLogsResult {
@@ -27,59 +32,15 @@ export interface DeleteAllAuditLogsResult {
   deletedCount: number;
 }
 
-interface ParsedDateBoundary {
-  sqlValue: Date | string;
-  timestampMs: number;
-}
-
-const parseDateBoundary = (rawDate: string, boundary: 'start' | 'end'): ParsedDateBoundary => {
-  const dateOnlyMatch = DATE_ONLY_REGEX.exec(rawDate);
-  if (dateOnlyMatch) {
-    const year = Number(dateOnlyMatch[1]);
-    const month = Number(dateOnlyMatch[2]);
-    const day = Number(dateOnlyMatch[3]);
-    const timeSuffix = boundary === 'start' ? '00:00:00' : '23:59:59';
-    const parsed =
-      boundary === 'start'
-        ? new Date(year, month - 1, day, 0, 0, 0, 0)
-        : new Date(year, month - 1, day, 23, 59, 59, 999);
-
-    if (Number.isNaN(parsed.getTime())) {
-      throw ApiError.badRequest(`Invalid ${boundary}Date value`);
-    }
-
-    return {
-      sqlValue: `${rawDate} ${timeSuffix}`,
-      timestampMs: parsed.getTime(),
-    };
-  }
-
-  const parsed = new Date(rawDate);
-  if (Number.isNaN(parsed.getTime())) {
-    throw ApiError.badRequest(`Invalid ${boundary}Date value`);
-  }
-
-  return {
-    sqlValue: parsed,
-    timestampMs: parsed.getTime(),
-  };
+export const recordAuditLog = async (
+  input: CreateAuditLogInput,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
+  return auditLogsModel.createAuditLog(input, connection);
 };
 
 export const listAuditLogs = async (query: ListAuditLogsQuery): Promise<PaginatedAuditLogsResult> => {
-  const startBoundary = query.startDate
-    ? parseDateBoundary(query.startDate, 'start')
-    : undefined;
-  const endBoundary = query.endDate
-    ? parseDateBoundary(query.endDate, 'end')
-    : undefined;
-
-  if (
-    startBoundary &&
-    endBoundary &&
-    startBoundary.timestampMs > endBoundary.timestampMs
-  ) {
-    throw ApiError.badRequest('endDate must be greater than or equal to startDate');
-  }
+  const { sqlStartDate, sqlEndDate } = resolveDateRange(query.startDate, query.endDate);
 
   const { items, total } = await auditLogsModel.findAuditLogs({
     page: query.page,
@@ -88,8 +49,8 @@ export const listAuditLogs = async (query: ListAuditLogsQuery): Promise<Paginate
     action: query.action,
     tableName: query.tableName,
     recordId: query.recordId,
-    startDate: startBoundary?.sqlValue,
-    endDate: endBoundary?.sqlValue,
+    startDate: sqlStartDate,
+    endDate: sqlEndDate,
     search: query.search,
     sortOrder: query.sortOrder,
   });
@@ -116,19 +77,78 @@ export const getAuditLogById = async (id: number): Promise<AuditLogRecord> => {
   return auditLog;
 };
 
-export const deleteAuditLogById = async (id: number): Promise<void> => {
-  const deletedRows = await auditLogsModel.deleteAuditLogById(id);
-  if (deletedRows === 0) {
-    throw ApiError.notFound('Audit log not found');
+export const deleteAuditLogById = async (
+  actor: AuthUser,
+  id: number,
+  meta: RequestMetadata,
+): Promise<void> => {
+  if (actor.role !== 'owner') {
+    throw ApiError.forbidden('Only owners can delete audit logs');
   }
+
+  await withTransaction(async (connection) => {
+    const existing = await auditLogsModel.findAuditLogById(id, connection);
+    if (!existing) {
+      throw ApiError.notFound('Audit log not found');
+    }
+
+    const deletedRows = await auditLogsModel.deleteAuditLogById(id, connection);
+    if (deletedRows === 0) {
+      throw ApiError.notFound('Audit log not found');
+    }
+
+    await auditLogsModel.createAuditLog(
+      {
+        userId: actor.id,
+        action: 'DELETE_AUDIT_LOG',
+        tableName: 'audit_logs',
+        recordId: existing.id,
+        oldValues: {
+          userId: existing.userId,
+          action: existing.action,
+          tableName: existing.tableName,
+          recordId: existing.recordId,
+        },
+        newValues: null,
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      },
+      connection,
+    );
+  });
 };
 
-export const deleteAllAuditLogs = async (): Promise<DeleteAllAuditLogsResult> => {
-  const deletedCount = await auditLogsModel.deleteAllAuditLogs();
-  return { deletedCount };
+export const deleteAllAuditLogs = async (
+  actor: AuthUser,
+  meta: RequestMetadata,
+): Promise<DeleteAllAuditLogsResult> => {
+  if (actor.role !== 'owner') {
+    throw ApiError.forbidden('Only owners can clear audit logs');
+  }
+
+  return withTransaction(async (connection) => {
+    const deletedCount = await auditLogsModel.deleteAllAuditLogs(connection);
+
+    await auditLogsModel.createAuditLog(
+      {
+        userId: actor.id,
+        action: 'CLEAR_AUDIT_LOGS',
+        tableName: 'audit_logs',
+        recordId: null,
+        oldValues: null,
+        newValues: { deletedCount },
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
+      },
+      connection,
+    );
+
+    return { deletedCount };
+  });
 };
 
 export const auditLogsService = {
+  recordAuditLog,
   listAuditLogs,
   getAuditLogById,
   deleteAuditLogById,

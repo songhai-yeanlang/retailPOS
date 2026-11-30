@@ -1,16 +1,14 @@
-import pool from '../../config/db.config';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
+import type { RequestMetadata } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import auditLogsModel from '../audit-logs/audit-logs.model';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
 import settingsModel from './settings.model';
 import type { SettingsRecord, UpdateSettingsFields } from './settings.model';
 
-const DEFAULT_EXCHANGE_RATE = 4100;
+export const DEFAULT_EXCHANGE_RATE = 4100;
 const DEFAULT_RECEIPT_FOOTER = 'Thank you! Please come again.';
-
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
 
 export interface UpdateSettingsInput {
   shopName?: string;
@@ -24,16 +22,6 @@ export interface UpdateExchangeRateInput {
   exchangeRate: number;
 }
 
-const normalizeNullableString = (value: string | null | undefined): string | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value.trim() === '') {
-    return null;
-  }
-  return value.trim();
-};
-
 const toAuditSnapshot = (settings: SettingsRecord): Record<string, unknown> => ({
   shopName: settings.shopName,
   phone: settings.phone,
@@ -41,6 +29,13 @@ const toAuditSnapshot = (settings: SettingsRecord): Record<string, unknown> => (
   exchangeRate: settings.exchangeRate,
   receiptFooter: settings.receiptFooter,
 });
+
+export const getEffectiveExchangeRate = async (
+  connection: PoolConnection | null = null,
+): Promise<number> => {
+  const settings = await settingsModel.findSettings(connection);
+  return settings?.exchangeRate ?? DEFAULT_EXCHANGE_RATE;
+};
 
 export const getSettings = async (): Promise<SettingsRecord> => {
   const settings = await settingsModel.findSettings();
@@ -51,20 +46,21 @@ export const getSettings = async (): Promise<SettingsRecord> => {
   return settings;
 };
 
-export const updateSettings = async (userId: number, input: UpdateSettingsInput, meta: RequestMetadata): Promise<SettingsRecord> => {
+export const updateSettings = async (
+  userId: number,
+  input: UpdateSettingsInput,
+  meta: RequestMetadata,
+): Promise<SettingsRecord> => {
   const normalizedShopName = input.shopName !== undefined ? input.shopName.trim() : undefined;
-  const normalizedPhone = normalizeNullableString(input.phone);
-  const normalizedAddress = normalizeNullableString(input.address);
-  const normalizedReceiptFooter = normalizeNullableString(input.receiptFooter);
+  const normalizedPhone = normalizeNullableText(input.phone);
+  const normalizedAddress = normalizeNullableText(input.address);
+  const normalizedReceiptFooter = normalizeNullableText(input.receiptFooter);
 
   if (normalizedShopName !== undefined && normalizedShopName.length === 0) {
     throw ApiError.badRequest('Shop name cannot be empty');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await settingsModel.findSettingsForUpdate(connection);
 
     if (!existing) {
@@ -72,26 +68,34 @@ export const updateSettings = async (userId: number, input: UpdateSettingsInput,
         throw ApiError.badRequest('Shop name is required when initializing shop settings');
       }
 
-      const newId = await settingsModel.createSettings(
-        {
-          shopName: normalizedShopName,
-          phone: normalizedPhone ?? null,
-          address: normalizedAddress ?? null,
-          exchangeRate: input.exchangeRate ?? DEFAULT_EXCHANGE_RATE,
-          receiptFooter:
-            normalizedReceiptFooter !== undefined
-              ? normalizedReceiptFooter
-              : DEFAULT_RECEIPT_FOOTER,
-        },
-        connection,
-      );
+      let newId: number;
+      try {
+        newId = await settingsModel.createSettings(
+          {
+            shopName: normalizedShopName,
+            phone: normalizedPhone ?? null,
+            address: normalizedAddress ?? null,
+            exchangeRate: input.exchangeRate ?? DEFAULT_EXCHANGE_RATE,
+            receiptFooter:
+              normalizedReceiptFooter !== undefined
+                ? normalizedReceiptFooter
+                : DEFAULT_RECEIPT_FOOTER,
+          },
+          connection,
+        );
+      } catch (error: unknown) {
+        if (isDuplicateEntryError(error)) {
+          throw ApiError.conflict('Shop settings were already initialized concurrently. Please retry.');
+        }
+        throw error;
+      }
 
       const created = await settingsModel.findSettingsById(newId, connection);
       if (!created) {
         throw ApiError.internal('Failed to retrieve created shop settings');
       }
 
-      await auditLogsModel.createAuditLog(
+      await auditLogsService.recordAuditLog(
         {
           userId,
           action: 'CREATE_SETTINGS',
@@ -105,7 +109,6 @@ export const updateSettings = async (userId: number, input: UpdateSettingsInput,
         connection,
       );
 
-      await connection.commit();
       return created;
     }
 
@@ -128,7 +131,6 @@ export const updateSettings = async (userId: number, input: UpdateSettingsInput,
     }
 
     if (Object.keys(fieldsToUpdate).length === 0) {
-      await connection.commit();
       return existing;
     }
 
@@ -139,7 +141,7 @@ export const updateSettings = async (userId: number, input: UpdateSettingsInput,
       throw ApiError.internal('Failed to retrieve updated shop settings');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId,
         action: 'UPDATE_SETTINGS',
@@ -153,28 +155,22 @@ export const updateSettings = async (userId: number, input: UpdateSettingsInput,
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateExchangeRate = async (userId: number, input: UpdateExchangeRateInput, meta: RequestMetadata): Promise<SettingsRecord> => {
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+export const updateExchangeRate = async (
+  userId: number,
+  input: UpdateExchangeRateInput,
+  meta: RequestMetadata,
+): Promise<SettingsRecord> => {
+  return withTransaction(async (connection) => {
     const existing = await settingsModel.findSettingsForUpdate(connection);
     if (!existing) {
       throw ApiError.notFound('Shop settings have not been configured yet');
     }
 
     if (existing.exchangeRate === input.exchangeRate) {
-      await connection.commit();
       return existing;
     }
 
@@ -185,7 +181,7 @@ export const updateExchangeRate = async (userId: number, input: UpdateExchangeRa
       throw ApiError.internal('Failed to retrieve updated shop settings');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId,
         action: 'UPDATE_EXCHANGE_RATE',
@@ -199,17 +195,12 @@ export const updateExchangeRate = async (userId: number, input: UpdateExchangeRa
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const settingsService = {
+  getEffectiveExchangeRate,
   getSettings,
   updateSettings,
   updateExchangeRate,

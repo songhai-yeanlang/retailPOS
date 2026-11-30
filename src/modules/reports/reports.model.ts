@@ -1,7 +1,7 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
 import type { UserRole } from '../../types/auth.types';
-import type { PaymentMethodType } from '../payments/payments.model';
+import type { PaymentMethodType } from '../../types/common.types';
 
 export type ReportGroupBy = 'day' | 'month' | 'year';
 export type TopProductsSortField = 'qtySold' | 'revenue' | 'grossProfit';

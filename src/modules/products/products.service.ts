@@ -1,21 +1,26 @@
-import pool from '../../config/db.config';
-import { deleteUploadedFile } from '../../middlewares/upload';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
+import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import auditLogsModel from '../audit-logs/audit-logs.model';
-import categoriesModel from '../categories/categories.model';
+import { deleteUploadedFile } from '../../utils/file-storage.util';
+import {
+  isDuplicateEntryError,
+  isForeignKeyReferenceError,
+  normalizeNullableId,
+  normalizeNullableText,
+  normalizeOptionalNullableId,
+} from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
+import categoriesService from '../categories/categories.service';
 import productsModel from './products.model';
 import type { ProductRecord, ProductSortField, UpdateProductFields } from './products.model';
 
-const MAX_TOTAL_STOCK = 2147483647;
+export const MAX_TOTAL_STOCK = 2147483647;
 
 export type StockAdjustmentAction = 'add' | 'deduct' | 'set';
-
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
+export type { ProductRecord };
 
 export interface ListProductsQuery {
   page: number;
@@ -26,7 +31,7 @@ export interface ListProductsQuery {
   outOfStock?: boolean;
   search?: string;
   sortBy: ProductSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface ListLowStockProductsQuery {
@@ -75,30 +80,6 @@ export interface AdjustProductStockInput {
   reason?: string | null;
 }
 
-const normalizeNullableText = (value: string | null | undefined): string | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value.trim() === '') {
-    return null;
-  }
-  return value.trim();
-};
-
-const normalizeNullableCategoryId = (value: number | string | null | undefined): number | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value === '') {
-    return null;
-  }
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw ApiError.badRequest('Category ID must be a positive integer');
-  }
-  return parsed;
-};
-
 const toAuditSnapshot = (product: ProductRecord): Record<string, unknown> => ({
   categoryId: product.categoryId,
   barcode: product.barcode,
@@ -112,17 +93,40 @@ const toAuditSnapshot = (product: ProductRecord): Record<string, unknown> => ({
   isActive: product.isActive,
 });
 
-const isForeignKeyReferenceError = (error: unknown): boolean => {
-  if (typeof error !== 'object' || error === null || !('code' in error)) {
-    return false;
-  }
-  return error.code === 'ER_ROW_IS_REFERENCED' || error.code === 'ER_ROW_IS_REFERENCED_2';
-};
-
 const assertCanManageProducts = (actor: AuthUser): void => {
   if (actor.role !== 'owner' && actor.role !== 'manager') {
     throw ApiError.forbidden('You do not have permission to manage products');
   }
+};
+
+export const lockProductById = async (
+  id: number,
+  connection: PoolConnection,
+): Promise<ProductRecord | null> => {
+  return productsModel.findProductByIdForUpdate(id, connection);
+};
+
+export const assertStockWithinLimit = (productName: string, nextStockQty: number): void => {
+  if (nextStockQty > MAX_TOTAL_STOCK) {
+    throw ApiError.badRequest(`Stock quantity for product "${productName}" exceeds the maximum allowed limit`);
+  }
+};
+
+export const setProductStockInTx = async (
+  productId: number,
+  nextStockQty: number,
+  connection: PoolConnection,
+): Promise<void> => {
+  await productsModel.updateProductStockById(productId, nextStockQty, connection);
+};
+
+export const setProductStockAndCostInTx = async (
+  productId: number,
+  nextStockQty: number,
+  latestCostPrice: number,
+  connection: PoolConnection,
+): Promise<void> => {
+  await productsModel.updateProductStockAndCostById(productId, nextStockQty, latestCostPrice, connection);
 };
 
 export const listProducts = async (query: ListProductsQuery): Promise<PaginatedProductsResult> => {
@@ -187,12 +191,17 @@ export const getProductByBarcode = async (barcode: string): Promise<ProductRecor
   return product;
 };
 
-export const createProduct = async (actor: AuthUser, input: CreateProductInput, uploadedImagePath: string | null, meta: RequestMetadata): Promise<ProductRecord> => {
+export const createProduct = async (
+  actor: AuthUser,
+  input: CreateProductInput,
+  uploadedImagePath: string | null,
+  meta: RequestMetadata,
+): Promise<ProductRecord> => {
   assertCanManageProducts(actor);
 
   const normalizedName = input.name.trim();
   const normalizedBarcode = normalizeNullableText(input.barcode) ?? null;
-  const normalizedCategoryId = normalizeNullableCategoryId(input.categoryId) ?? null;
+  const normalizedCategoryId = normalizeNullableId(input.categoryId, 'Category ID');
   const normalizedUnit = input.unit.trim() || 'pcs';
 
   if (!normalizedName) {
@@ -207,19 +216,18 @@ export const createProduct = async (actor: AuthUser, input: CreateProductInput, 
     throw ApiError.badRequest('Alert quantity must be a valid non-negative integer');
   }
 
-  if (!Number.isFinite(input.costPrice) || input.costPrice < 0 || !Number.isFinite(input.sellPrice) || input.sellPrice < 0) {
+  if (
+    !Number.isFinite(input.costPrice) ||
+    input.costPrice < 0 ||
+    !Number.isFinite(input.sellPrice) ||
+    input.sellPrice < 0
+  ) {
     throw ApiError.badRequest('Cost price and sell price must be non-negative numbers');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     if (normalizedCategoryId !== null) {
-      const category = await categoriesModel.findCategoryById(normalizedCategoryId, connection);
-      if (!category) {
-        throw ApiError.badRequest('Selected category does not exist');
-      }
+      await categoriesService.ensureCategoryExists(normalizedCategoryId, connection);
     }
 
     if (normalizedBarcode !== null) {
@@ -229,28 +237,36 @@ export const createProduct = async (actor: AuthUser, input: CreateProductInput, 
       }
     }
 
-    const productId = await productsModel.createProduct(
-      {
-        categoryId: normalizedCategoryId,
-        barcode: normalizedBarcode,
-        name: normalizedName,
-        costPrice: input.costPrice,
-        sellPrice: input.sellPrice,
-        stockQty: input.stockQty,
-        alertQty: input.alertQty,
-        unit: normalizedUnit,
-        image: uploadedImagePath,
-        isActive: input.isActive,
-      },
-      connection,
-    );
+    let productId: number;
+    try {
+      productId = await productsModel.createProduct(
+        {
+          categoryId: normalizedCategoryId,
+          barcode: normalizedBarcode,
+          name: normalizedName,
+          costPrice: input.costPrice,
+          sellPrice: input.sellPrice,
+          stockQty: input.stockQty,
+          alertQty: input.alertQty,
+          unit: normalizedUnit,
+          image: uploadedImagePath,
+          isActive: input.isActive,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Product barcode already exists');
+      }
+      throw error;
+    }
 
     const created = await productsModel.findProductById(productId, connection);
     if (!created) {
       throw ApiError.internal('Failed to retrieve created product');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'CREATE_PRODUCT',
@@ -264,17 +280,17 @@ export const createProduct = async (actor: AuthUser, input: CreateProductInput, 
       connection,
     );
 
-    await connection.commit();
     return created;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateProduct = async (actor: AuthUser, id: number, input: UpdateProductInput, uploadedImagePath: string | null, meta: RequestMetadata): Promise<ProductRecord> => {
+export const updateProduct = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateProductInput,
+  uploadedImagePath: string | null,
+  meta: RequestMetadata,
+): Promise<ProductRecord> => {
   assertCanManageProducts(actor);
 
   const hasBodyFields = Object.values(input).some((value) => value !== undefined);
@@ -288,7 +304,7 @@ export const updateProduct = async (actor: AuthUser, id: number, input: UpdatePr
 
   const normalizedName = input.name !== undefined ? input.name.trim() : undefined;
   const normalizedBarcode = normalizeNullableText(input.barcode);
-  const normalizedCategoryId = normalizeNullableCategoryId(input.categoryId);
+  const normalizedCategoryId = normalizeOptionalNullableId(input.categoryId, 'Category ID');
   const normalizedUnit = input.unit !== undefined ? input.unit.trim() : undefined;
 
   if (normalizedName !== undefined && normalizedName.length === 0) {
@@ -299,20 +315,23 @@ export const updateProduct = async (actor: AuthUser, id: number, input: UpdatePr
     throw ApiError.badRequest('Unit cannot be empty');
   }
 
-  if (input.alertQty !== undefined && (!Number.isInteger(input.alertQty) || input.alertQty < 0 || input.alertQty > MAX_TOTAL_STOCK)) {
+  if (
+    input.alertQty !== undefined &&
+    (!Number.isInteger(input.alertQty) || input.alertQty < 0 || input.alertQty > MAX_TOTAL_STOCK)
+  ) {
     throw ApiError.badRequest('Alert quantity must be a valid non-negative integer');
   }
 
-  if ((input.costPrice !== undefined && (!Number.isFinite(input.costPrice) || input.costPrice < 0)) || (input.sellPrice !== undefined && (!Number.isFinite(input.sellPrice) || input.sellPrice < 0))) {
+  if (
+    (input.costPrice !== undefined && (!Number.isFinite(input.costPrice) || input.costPrice < 0)) ||
+    (input.sellPrice !== undefined && (!Number.isFinite(input.sellPrice) || input.sellPrice < 0))
+  ) {
     throw ApiError.badRequest('Cost price and sell price must be non-negative numbers');
   }
 
   let oldImageToDelete: string | null = null;
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  const updated = await withTransaction(async (connection) => {
     const existing = await productsModel.findProductByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Product not found');
@@ -322,10 +341,7 @@ export const updateProduct = async (actor: AuthUser, id: number, input: UpdatePr
 
     if (normalizedCategoryId !== undefined && normalizedCategoryId !== existing.categoryId) {
       if (normalizedCategoryId !== null) {
-        const category = await categoriesModel.findCategoryById(normalizedCategoryId, connection);
-        if (!category) {
-          throw ApiError.badRequest('Selected category does not exist');
-        }
+        await categoriesService.ensureCategoryExists(normalizedCategoryId, connection);
       }
       fieldsToUpdate.categoryId = normalizedCategoryId;
     }
@@ -376,53 +392,56 @@ export const updateProduct = async (actor: AuthUser, id: number, input: UpdatePr
 
     if (Object.keys(fieldsToUpdate).length === 0) {
       const current = await productsModel.findProductById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
-    await productsModel.updateProductById(existing.id, fieldsToUpdate, connection);
+    try {
+      await productsModel.updateProductById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Product barcode already exists');
+      }
+      throw error;
+    }
 
-    const updated = await productsModel.findProductById(existing.id, connection);
-    if (!updated) {
+    const refreshed = await productsModel.findProductById(existing.id, connection);
+    if (!refreshed) {
       throw ApiError.internal('Failed to retrieve updated product');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_PRODUCT',
         tableName: 'products',
-        recordId: updated.id,
+        recordId: refreshed.id,
         oldValues: toAuditSnapshot(existing),
-        newValues: toAuditSnapshot(updated),
+        newValues: toAuditSnapshot(refreshed),
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
       connection,
     );
 
-    await connection.commit();
+    return refreshed;
+  });
 
-    if (oldImageToDelete) {
-      void deleteUploadedFile(oldImageToDelete);
-    }
-
-    return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
+  if (oldImageToDelete) {
+    void deleteUploadedFile(oldImageToDelete);
   }
+
+  return updated;
 };
 
-export const updateProductStatus = async (actor: AuthUser, id: number, input: UpdateProductStatusInput, meta: RequestMetadata): Promise<ProductRecord> => {
+export const updateProductStatus = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateProductStatusInput,
+  meta: RequestMetadata,
+): Promise<ProductRecord> => {
   assertCanManageProducts(actor);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await productsModel.findProductByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Product not found');
@@ -430,7 +449,6 @@ export const updateProductStatus = async (actor: AuthUser, id: number, input: Up
 
     if (existing.isActive === input.isActive) {
       const current = await productsModel.findProductById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
@@ -441,7 +459,7 @@ export const updateProductStatus = async (actor: AuthUser, id: number, input: Up
       throw ApiError.internal('Failed to retrieve updated product');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_PRODUCT_STATUS',
@@ -455,17 +473,16 @@ export const updateProductStatus = async (actor: AuthUser, id: number, input: Up
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const adjustProductStock = async (actor: AuthUser, id: number, input: AdjustProductStockInput, meta: RequestMetadata): Promise<ProductRecord> => {
+export const adjustProductStock = async (
+  actor: AuthUser,
+  id: number,
+  input: AdjustProductStockInput,
+  meta: RequestMetadata,
+): Promise<ProductRecord> => {
   assertCanManageProducts(actor);
 
   if (!Number.isInteger(input.qty) || input.qty < 0 || input.qty > MAX_TOTAL_STOCK) {
@@ -478,10 +495,7 @@ export const adjustProductStock = async (actor: AuthUser, id: number, input: Adj
 
   const normalizedReason = normalizeNullableText(input.reason) ?? null;
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await productsModel.findProductByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Product not found');
@@ -504,7 +518,6 @@ export const adjustProductStock = async (actor: AuthUser, id: number, input: Adj
 
     if (nextStockQty === existing.stockQty) {
       const current = await productsModel.findProductById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
@@ -515,7 +528,7 @@ export const adjustProductStock = async (actor: AuthUser, id: number, input: Adj
       throw ApiError.internal('Failed to retrieve updated product');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'ADJUST_PRODUCT_STOCK',
@@ -534,27 +547,22 @@ export const adjustProductStock = async (actor: AuthUser, id: number, input: Adj
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const deleteProduct = async (actor: AuthUser, id: number, meta: RequestMetadata): Promise<void> => {
+export const deleteProduct = async (
+  actor: AuthUser,
+  id: number,
+  meta: RequestMetadata,
+): Promise<void> => {
   if (actor.role !== 'owner') {
     throw ApiError.forbidden('Only owners can delete products');
   }
 
   let imageToDelete: string | null = null;
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const existing = await productsModel.findProductByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Product not found');
@@ -573,7 +581,7 @@ export const deleteProduct = async (actor: AuthUser, id: number, meta: RequestMe
 
     imageToDelete = existing.image;
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'DELETE_PRODUCT',
@@ -586,21 +594,18 @@ export const deleteProduct = async (actor: AuthUser, id: number, meta: RequestMe
       },
       connection,
     );
+  });
 
-    await connection.commit();
-
-    if (imageToDelete) {
-      void deleteUploadedFile(imageToDelete);
-    }
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
+  if (imageToDelete) {
+    void deleteUploadedFile(imageToDelete);
   }
 };
 
 export const productsService = {
+  lockProductById,
+  assertStockWithinLimit,
+  setProductStockInTx,
+  setProductStockAndCostInTx,
   listProducts,
   listLowStockProducts,
   getProductById,

@@ -3,11 +3,11 @@ import { authenticate, authorize } from '../../middlewares/authenticate';
 import { validate } from '../../middlewares/validate';
 import customersController from './customers.controller';
 import {
-    adjustCustomerPointsSchema,
-    createCustomerSchema,
-    customerIdParamSchema,
-    listCustomersSchema,
-    updateCustomerSchema,
+  adjustCustomerPointsSchema,
+  createCustomerSchema,
+  customerIdParamSchema,
+  listCustomersSchema,
+  updateCustomerSchema,
 } from './customers.validation';
 
 const router = Router();

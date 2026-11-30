@@ -1,17 +1,12 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import suppliersService from './suppliers.service';
 import type {
   CreateSupplierInput,
   ListSuppliersQuery,
-  RequestMetadata,
   UpdateSupplierInput,
 } from './suppliers.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const listSuppliers = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

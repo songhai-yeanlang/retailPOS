@@ -1,5 +1,6 @@
 import Joi from 'joi';
 import type { ValidationSchema } from '../../middlewares/validate';
+import { booleanField, idParamField } from '../../utils/validation.util';
 
 const MAX_PRICE = 9999999999.99;
 const MAX_QTY = 100000000;
@@ -45,9 +46,9 @@ export const listProductsSchema: ValidationSchema = {
     page: Joi.number().empty('').integer().min(1).default(1),
     limit: Joi.number().empty('').integer().min(1).max(100).default(20),
     categoryId: Joi.number().empty('').integer().positive().optional(),
-    isActive: Joi.boolean().empty('').optional(),
-    lowStock: Joi.boolean().empty('').optional(),
-    outOfStock: Joi.boolean().empty('').optional(),
+    isActive: booleanField().empty('').optional(),
+    lowStock: booleanField().empty('').optional(),
+    outOfStock: booleanField().empty('').optional(),
     search: Joi.string().trim().empty('').max(100).optional(),
     sortBy: Joi.string().trim().empty('').valid('id', 'name', 'sellPrice', 'costPrice', 'stockQty', 'createdAt').default('createdAt'),
     sortOrder: Joi.string().trim().empty('').lowercase().valid('asc', 'desc').default('desc'),
@@ -65,12 +66,7 @@ export const listLowStockProductsSchema: ValidationSchema = {
 
 export const productIdParamSchema: ValidationSchema = {
   params: Joi.object({
-    id: Joi.number().integer().positive().required().messages({
-      'number.base': 'Product ID must be a valid number',
-      'number.integer': 'Product ID must be an integer',
-      'number.positive': 'Product ID must be a positive integer',
-      'any.required': 'Product ID is required',
-    }),
+    id: idParamField('Product ID'),
   }),
 };
 
@@ -94,7 +90,7 @@ export const createProductSchema: ValidationSchema = {
     stockQty: nonNegativeIntField('Stock quantity').empty('').default(0),
     alertQty: nonNegativeIntField('Alert quantity').empty('').default(5),
     unit: unitField.empty('').default('pcs'),
-    isActive: Joi.boolean().empty('').default(true),
+    isActive: booleanField().empty('').default(true),
   }),
 };
 
@@ -111,15 +107,15 @@ export const updateProductSchema: ValidationSchema = {
     sellPrice: priceField('Sell price').empty('').optional(),
     alertQty: nonNegativeIntField('Alert quantity').empty('').optional(),
     unit: unitField.empty('').optional(),
-    isActive: Joi.boolean().empty('').optional(),
-    removeImage: Joi.boolean().empty('').optional(),
+    isActive: booleanField().empty('').optional(),
+    removeImage: booleanField().empty('').optional(),
   }),
 };
 
 export const updateProductStatusSchema: ValidationSchema = {
   params: productIdParamSchema.params,
   body: Joi.object({
-    isActive: Joi.boolean().required().messages({
+    isActive: booleanField().required().messages({
       'boolean.base': 'isActive must be a boolean',
       'any.required': 'isActive is required',
     }),

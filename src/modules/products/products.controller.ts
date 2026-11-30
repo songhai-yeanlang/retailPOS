@@ -1,20 +1,15 @@
 import type { NextFunction, Request, Response } from 'express';
 import ApiError from '../../utils/api-error';
+import { getRequestMeta } from '../../utils/request.util';
 import productsService from './products.service';
 import type {
   AdjustProductStockInput,
   CreateProductInput,
   ListLowStockProductsQuery,
   ListProductsQuery,
-  RequestMetadata,
   UpdateProductInput,
   UpdateProductStatusInput,
 } from './products.service';
-
-const getRequestMeta = (req: Request): RequestMetadata => ({
-  ipAddress: req.ip || req.socket?.remoteAddress || null,
-  userAgent: req.get('user-agent') || null,
-});
 
 export const listProducts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {

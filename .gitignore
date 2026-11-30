@@ -13,8 +13,6 @@ dist/
 uploads/*
 !uploads/.gitkeep
 
-src/scripts/*
-!src/scripts/.gitkeep
 
 # Logs & OS files
 *.log
@@ -24,4 +22,4 @@ Thumbs.db
 
 FIVE_LAYERS_GUIDE.md
 
-api.json
+Retail POS.postman_collection.json

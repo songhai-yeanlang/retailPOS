@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS settings (
     address TEXT,
     exchange_rate DECIMAL(12, 2) NOT NULL DEFAULT 4100.00,
     receipt_footer VARCHAR(255) DEFAULT 'Thank you! Please come again.',
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    CONSTRAINT chk_settings_exchange_rate CHECK (exchange_rate > 0)
 ) ENGINE=InnoDB;
 
 -- ==========================================
@@ -24,12 +25,14 @@ CREATE TABLE IF NOT EXISTS users (
     id INT AUTO_INCREMENT PRIMARY KEY,
     full_name VARCHAR(100) NOT NULL,
     username VARCHAR(50) NOT NULL UNIQUE,
-    email VARCHAR(100) UNIQUE NULL,                      
-    password VARCHAR(255) NOT NULL,                     
+    email VARCHAR(100) UNIQUE NULL,
+    password VARCHAR(255) NOT NULL,
     role ENUM('owner', 'manager', 'cashier') NOT NULL DEFAULT 'cashier',
-    is_active TINYINT(1) NOT NULL DEFAULT 1,            
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    token_version INT UNSIGNED NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_users_role_active (role, is_active)
 ) ENGINE=InnoDB;
 
 -- ==========================================
@@ -41,7 +44,7 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     token VARCHAR(500) NOT NULL UNIQUE,
     expires_at DATETIME NOT NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_refresh_tokens_user (user_id),
+    INDEX idx_refresh_tokens_user_expires (user_id, expires_at),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
@@ -66,7 +69,7 @@ CREATE TABLE IF NOT EXISTS password_resets (
 -- ==========================================
 CREATE TABLE IF NOT EXISTS categories (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(100) NOT NULL,
+    name VARCHAR(100) NOT NULL UNIQUE,
     description TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
@@ -76,7 +79,7 @@ CREATE TABLE IF NOT EXISTS categories (
 -- ==========================================
 CREATE TABLE IF NOT EXISTS suppliers (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(150) NOT NULL,
+    name VARCHAR(150) NOT NULL UNIQUE,
     phone VARCHAR(50),
     address TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -100,6 +103,11 @@ CREATE TABLE IF NOT EXISTS products (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     INDEX idx_products_name (name),
+    INDEX idx_products_active_category_created (is_active, category_id, created_at),
+    INDEX idx_products_active_stock (is_active, stock_qty, alert_qty),
+    CONSTRAINT chk_products_non_negative CHECK (
+        cost_price >= 0 AND sell_price >= 0 AND stock_qty >= 0 AND alert_qty >= 0
+    ),
     FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
@@ -109,11 +117,13 @@ CREATE TABLE IF NOT EXISTS products (
 CREATE TABLE IF NOT EXISTS customers (
     id INT AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(100) NOT NULL,
-    phone VARCHAR(50),
+    phone VARCHAR(50) NULL UNIQUE,
     address TEXT,
     points INT NOT NULL DEFAULT 0,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_customers_phone (phone)
+    INDEX idx_customers_points (points),
+    INDEX idx_customers_created_at (created_at),
+    CONSTRAINT chk_customers_points CHECK (points >= 0)
 ) ENGINE=InnoDB;
 
 -- ==========================================
@@ -121,12 +131,12 @@ CREATE TABLE IF NOT EXISTS customers (
 -- ==========================================
 CREATE TABLE IF NOT EXISTS payment_methods (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(50) NOT NULL UNIQUE,                      
+    name VARCHAR(50) NOT NULL UNIQUE,
     type ENUM('cash', 'qr', 'card', 'other') NOT NULL DEFAULT 'cash',
-    account_name VARCHAR(100) NULL,                        
-    account_number VARCHAR(50) NULL,                       
-    qr_image VARCHAR(255) NULL,                            
-    is_active TINYINT(1) NOT NULL DEFAULT 1,               
+    account_name VARCHAR(100) NULL,
+    account_number VARCHAR(50) NULL,
+    qr_image VARCHAR(255) NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
@@ -138,19 +148,26 @@ CREATE TABLE IF NOT EXISTS sales (
     invoice_no VARCHAR(50) NOT NULL UNIQUE,
     user_id INT NOT NULL,
     customer_id INT,
-    payment_method_id INT NOT NULL,                       
-    payment_ref VARCHAR(100) NULL,                        
+    payment_method_id INT NOT NULL,
+    payment_ref VARCHAR(100) NULL,
     subtotal DECIMAL(12, 2) NOT NULL,
     discount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
     tax DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
     total_amount DECIMAL(12, 2) NOT NULL,
     paid_amount DECIMAL(12, 2) NOT NULL,
-    change_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,   
+    change_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
     exchange_rate DECIMAL(12, 2) NOT NULL DEFAULT 4100.00,
     status ENUM('completed', 'cancelled', 'refunded') NOT NULL DEFAULT 'completed',
     note TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_sales_created_at (created_at),
+    INDEX idx_sales_status_created (status, created_at),
+    INDEX idx_sales_customer_status (customer_id, status),
+    INDEX idx_sales_payment_status_created (payment_method_id, status, created_at),
+    INDEX idx_sales_user_status_created (user_id, status, created_at),
+    CONSTRAINT chk_sales_amounts CHECK (
+        subtotal >= 0 AND discount >= 0 AND tax >= 0 AND total_amount >= 0 AND paid_amount >= 0 AND change_amount >= 0 AND exchange_rate > 0
+    ),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
     FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE SET NULL,
     FOREIGN KEY (payment_method_id) REFERENCES payment_methods(id) ON DELETE RESTRICT
@@ -164,9 +181,12 @@ CREATE TABLE IF NOT EXISTS sale_items (
     sale_id INT NOT NULL,
     product_id INT NOT NULL,
     qty INT NOT NULL,
-    cost_price DECIMAL(12, 2) NOT NULL,                   
-    unit_price DECIMAL(12, 2) NOT NULL,                
-    subtotal DECIMAL(12, 2) NOT NULL,                     
+    cost_price DECIMAL(12, 2) NOT NULL,
+    unit_price DECIMAL(12, 2) NOT NULL,
+    subtotal DECIMAL(12, 2) NOT NULL,
+    CONSTRAINT chk_sale_items_values CHECK (
+        qty > 0 AND cost_price >= 0 AND unit_price >= 0 AND subtotal >= 0
+    ),
     FOREIGN KEY (sale_id) REFERENCES sales(id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
@@ -184,6 +204,9 @@ CREATE TABLE IF NOT EXISTS purchases (
     note TEXT,
     purchase_date DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_purchases_date (purchase_date),
+    INDEX idx_purchases_status_date (status, purchase_date),
+    INDEX idx_purchases_supplier_status_date (supplier_id, status, purchase_date),
+    CONSTRAINT chk_purchases_total_amount CHECK (total_amount >= 0),
     FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE SET NULL,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
@@ -198,6 +221,9 @@ CREATE TABLE IF NOT EXISTS purchase_items (
     qty INT NOT NULL,
     cost_price DECIMAL(12, 2) NOT NULL,
     subtotal DECIMAL(12, 2) NOT NULL,
+    CONSTRAINT chk_purchase_items_values CHECK (
+        qty > 0 AND cost_price >= 0 AND subtotal >= 0
+    ),
     FOREIGN KEY (purchase_id) REFERENCES purchases(id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
@@ -207,19 +233,18 @@ CREATE TABLE IF NOT EXISTS purchase_items (
 -- ==========================================
 CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
-    user_id INT NULL,                                 
-    action VARCHAR(50) NOT NULL,                          
-    table_name VARCHAR(50) NOT NULL,                    
-    record_id INT NULL,                                  
-    old_values JSON NULL,                               
-    new_values JSON NULL,                                  
-    ip_address VARCHAR(45) NULL,                         
-    user_agent VARCHAR(255) NULL,                         
+    user_id INT NULL,
+    action VARCHAR(50) NOT NULL,
+    table_name VARCHAR(50) NOT NULL,
+    record_id INT NULL,
+    old_values JSON NULL,
+    new_values JSON NULL,
+    ip_address VARCHAR(45) NULL,
+    user_agent VARCHAR(255) NULL,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_audit_user (user_id),
     INDEX idx_audit_table_record (table_name, record_id),
     INDEX idx_audit_created_at (created_at),
+    INDEX idx_audit_action_created (action, created_at),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
-
-

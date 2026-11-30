@@ -1,6 +1,7 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
-import type { PaymentMethodType } from '../payments/payments.model';
+import type { PaymentMethodType } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 export type SaleStatus = 'completed' | 'cancelled' | 'refunded';
 export type SaleSortField = 'id' | 'createdAt' | 'totalAmount' | 'status';
@@ -52,6 +53,12 @@ interface SaleItemRow extends RowDataPacket {
 
 interface CountRow extends RowDataPacket {
   total: number;
+}
+
+interface SaleItemAggRow extends RowDataPacket {
+  sale_id: number;
+  item_count: number;
+  total_qty: number | string;
 }
 
 export interface SaleUserSummary {
@@ -180,8 +187,6 @@ const SALE_SELECT_COLUMNS = `
   sa.status,
   sa.note,
   sa.created_at,
-  (SELECT COUNT(*) FROM sale_items si WHERE si.sale_id = sa.id) AS item_count,
-  (SELECT COALESCE(SUM(si.qty), 0) FROM sale_items si WHERE si.sale_id = sa.id) AS total_qty,
   u.id AS u_id,
   u.full_name AS u_full_name,
   u.username AS u_username,
@@ -232,10 +237,6 @@ const SORT_COLUMN_MAP: Record<SaleSortField, string> = {
   createdAt: 'sa.created_at',
   totalAmount: 'sa.total_amount',
   status: 'sa.status',
-};
-
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
 };
 
 const mapSaleRow = (row: SaleRow): SaleRecord => ({
@@ -380,8 +381,40 @@ export const findSales = async (filters: FindSalesFilters, connection: PoolConne
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const saleIds = rows.map((row) => Number(row.id));
+  const placeholders = saleIds.map(() => '?').join(', ');
+  const [aggRows] = await db.query<SaleItemAggRow[]>(
+    `SELECT
+       sale_id,
+       COUNT(*) AS item_count,
+       COALESCE(SUM(qty), 0) AS total_qty
+     FROM sale_items
+     WHERE sale_id IN (${placeholders})
+     GROUP BY sale_id`,
+    saleIds,
+  );
+
+  const statsBySaleId = new Map<number, { itemCount: number; totalQty: number }>();
+  for (const agg of aggRows) {
+    statsBySaleId.set(Number(agg.sale_id), {
+      itemCount: Number(agg.item_count ?? 0),
+      totalQty: Number(agg.total_qty ?? 0),
+    });
+  }
+
   return {
-    items: rows.map(mapSaleRow),
+    items: rows.map((row) => {
+      const stats = statsBySaleId.get(Number(row.id));
+      return {
+        ...mapSaleRow(row),
+        itemCount: stats?.itemCount ?? 0,
+        totalQty: stats?.totalQty ?? 0,
+      };
+    }),
     total,
   };
 };
@@ -389,14 +422,26 @@ export const findSales = async (filters: FindSalesFilters, connection: PoolConne
 export const findSaleById = async (id: number, connection: PoolConnection | null = null): Promise<SaleRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<SaleRow[]>(
-    `SELECT ${SALE_SELECT_COLUMNS}
+    `SELECT
+       ${SALE_SELECT_COLUMNS},
+       COALESCE(si_agg.item_count, 0) AS item_count,
+       COALESCE(si_agg.total_qty, 0) AS total_qty
      FROM sales sa
      LEFT JOIN users u ON sa.user_id = u.id
      LEFT JOIN customers c ON sa.customer_id = c.id
      LEFT JOIN payment_methods pm ON sa.payment_method_id = pm.id
+     LEFT JOIN (
+       SELECT
+         sale_id,
+         COUNT(*) AS item_count,
+         COALESCE(SUM(qty), 0) AS total_qty
+       FROM sale_items
+       WHERE sale_id = ?
+       GROUP BY sale_id
+     ) si_agg ON si_agg.sale_id = sa.id
      WHERE sa.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapSaleRow(rows[0]) : null;
@@ -415,7 +460,28 @@ export const findSaleByInvoiceNo = async (invoiceNo: string, connection: PoolCon
     [invoiceNo],
   );
 
-  return rows[0] ? mapSaleRow(rows[0]) : null;
+  const saleRow = rows[0];
+  if (!saleRow) {
+    return null;
+  }
+
+  const [aggRows] = await db.query<SaleItemAggRow[]>(
+    `SELECT
+       sale_id,
+       COUNT(*) AS item_count,
+       COALESCE(SUM(qty), 0) AS total_qty
+     FROM sale_items
+     WHERE sale_id = ?
+     GROUP BY sale_id`,
+    [saleRow.id],
+  );
+
+  const agg = aggRows[0];
+  return {
+    ...mapSaleRow(saleRow),
+    itemCount: Number(agg?.item_count ?? 0),
+    totalQty: Number(agg?.total_qty ?? 0),
+  };
 };
 
 export const existsSaleByInvoiceNo = async (invoiceNo: string, connection: PoolConnection | null = null): Promise<boolean> => {

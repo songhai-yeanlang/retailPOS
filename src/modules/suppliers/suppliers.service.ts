@@ -1,22 +1,20 @@
-import pool from '../../config/db.config';
+import type { PoolConnection } from 'mysql2/promise';
+import { withTransaction } from '../../config/db.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
+import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import auditLogsModel from '../audit-logs/audit-logs.model';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
+import auditLogsService from '../audit-logs/audit-logs.service';
 import suppliersModel from './suppliers.model';
 import type { SupplierRecord, SupplierSortField, UpdateSupplierFields } from './suppliers.model';
-
-export interface RequestMetadata {
-  ipAddress: string | null;
-  userAgent: string | null;
-}
 
 export interface ListSuppliersQuery {
   page: number;
   limit: number;
   search?: string;
   sortBy: SupplierSortField;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface PaginatedSuppliersResult {
@@ -36,16 +34,6 @@ export interface UpdateSupplierInput {
   address?: string | null;
 }
 
-const normalizeNullableText = (value: string | null | undefined): string | null | undefined => {
-  if (value === undefined) {
-    return undefined;
-  }
-  if (value === null || value.trim() === '') {
-    return null;
-  }
-  return value.trim();
-};
-
 const toAuditSnapshot = (supplier: SupplierRecord): Record<string, unknown> => ({
   name: supplier.name,
   phone: supplier.phone,
@@ -56,6 +44,17 @@ const assertCanManageSuppliers = (actor: AuthUser): void => {
   if (actor.role !== 'owner' && actor.role !== 'manager') {
     throw ApiError.forbidden('You do not have permission to manage suppliers');
   }
+};
+
+export const ensureSupplierExists = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<SupplierRecord> => {
+  const supplier = await suppliersModel.findSupplierById(id, connection);
+  if (!supplier) {
+    throw ApiError.badRequest('Selected supplier does not exist');
+  }
+  return supplier;
 };
 
 export const listSuppliers = async (query: ListSuppliersQuery): Promise<PaginatedSuppliersResult> => {
@@ -89,7 +88,11 @@ export const getSupplierById = async (id: number): Promise<SupplierRecord> => {
   return supplier;
 };
 
-export const createSupplier = async (actor: AuthUser, input: CreateSupplierInput, meta: RequestMetadata): Promise<SupplierRecord> => {
+export const createSupplier = async (
+  actor: AuthUser,
+  input: CreateSupplierInput,
+  meta: RequestMetadata,
+): Promise<SupplierRecord> => {
   assertCanManageSuppliers(actor);
 
   const normalizedName = input.name.trim();
@@ -100,30 +103,35 @@ export const createSupplier = async (actor: AuthUser, input: CreateSupplierInput
     throw ApiError.badRequest('Supplier name is required');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const duplicate = await suppliersModel.findSupplierByName(normalizedName, undefined, connection);
     if (duplicate) {
       throw ApiError.conflict('Supplier name already exists');
     }
 
-    const supplierId = await suppliersModel.createSupplier(
-      {
-        name: normalizedName,
-        phone: normalizedPhone,
-        address: normalizedAddress,
-      },
-      connection,
-    );
+    let supplierId: number;
+    try {
+      supplierId = await suppliersModel.createSupplier(
+        {
+          name: normalizedName,
+          phone: normalizedPhone,
+          address: normalizedAddress,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Supplier name already exists');
+      }
+      throw error;
+    }
 
     const created = await suppliersModel.findSupplierById(supplierId, connection);
     if (!created) {
       throw ApiError.internal('Failed to retrieve created supplier');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'CREATE_SUPPLIER',
@@ -137,17 +145,16 @@ export const createSupplier = async (actor: AuthUser, input: CreateSupplierInput
       connection,
     );
 
-    await connection.commit();
     return created;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const updateSupplier = async (actor: AuthUser, id: number, input: UpdateSupplierInput, meta: RequestMetadata): Promise<SupplierRecord> => {
+export const updateSupplier = async (
+  actor: AuthUser,
+  id: number,
+  input: UpdateSupplierInput,
+  meta: RequestMetadata,
+): Promise<SupplierRecord> => {
   assertCanManageSuppliers(actor);
 
   const normalizedName = input.name !== undefined ? input.name.trim() : undefined;
@@ -158,10 +165,7 @@ export const updateSupplier = async (actor: AuthUser, id: number, input: UpdateS
     throw ApiError.badRequest('Supplier name cannot be empty');
   }
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  return withTransaction(async (connection) => {
     const existing = await suppliersModel.findSupplierByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Supplier not found');
@@ -187,18 +191,24 @@ export const updateSupplier = async (actor: AuthUser, id: number, input: UpdateS
 
     if (Object.keys(fieldsToUpdate).length === 0) {
       const current = await suppliersModel.findSupplierById(existing.id, connection);
-      await connection.commit();
       return current ?? existing;
     }
 
-    await suppliersModel.updateSupplierById(existing.id, fieldsToUpdate, connection);
+    try {
+      await suppliersModel.updateSupplierById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Supplier name already exists');
+      }
+      throw error;
+    }
 
     const updated = await suppliersModel.findSupplierById(existing.id, connection);
     if (!updated) {
       throw ApiError.internal('Failed to retrieve updated supplier');
     }
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'UPDATE_SUPPLIER',
@@ -212,23 +222,18 @@ export const updateSupplier = async (actor: AuthUser, id: number, input: UpdateS
       connection,
     );
 
-    await connection.commit();
     return updated;
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
-export const deleteSupplier = async (actor: AuthUser, id: number, meta: RequestMetadata): Promise<void> => {
+export const deleteSupplier = async (
+  actor: AuthUser,
+  id: number,
+  meta: RequestMetadata,
+): Promise<void> => {
   assertCanManageSuppliers(actor);
 
-  const connection = await pool.getConnection();
-  try {
-    await connection.beginTransaction();
-
+  await withTransaction(async (connection) => {
     const existing = await suppliersModel.findSupplierByIdForUpdate(id, connection);
     if (!existing) {
       throw ApiError.notFound('Supplier not found');
@@ -236,7 +241,7 @@ export const deleteSupplier = async (actor: AuthUser, id: number, meta: RequestM
 
     await suppliersModel.deleteSupplierById(existing.id, connection);
 
-    await auditLogsModel.createAuditLog(
+    await auditLogsService.recordAuditLog(
       {
         userId: actor.id,
         action: 'DELETE_SUPPLIER',
@@ -249,17 +254,11 @@ export const deleteSupplier = async (actor: AuthUser, id: number, meta: RequestM
       },
       connection,
     );
-
-    await connection.commit();
-  } catch (error: unknown) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
+  });
 };
 
 export const suppliersService = {
+  ensureSupplierExists,
   listSuppliers,
   getSupplierById,
   createSupplier,

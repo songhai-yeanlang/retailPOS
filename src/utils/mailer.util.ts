@@ -10,7 +10,7 @@ export interface SendMailOptions {
   html?: string;
 }
 
-const isMailConfigured = (): boolean => {
+export const isMailConfigured = (): boolean => {
   return Boolean(env.mail.host && env.mail.user && env.mail.pass);
 };
 
@@ -110,6 +110,7 @@ export const sendPasswordResetOtpEmail = async (
 export const sendPasswordResetEmail = sendPasswordResetOtpEmail;
 
 export const mailer = {
+  isMailConfigured,
   verifyMailer,
   sendMail,
   sendPasswordResetOtpEmail,

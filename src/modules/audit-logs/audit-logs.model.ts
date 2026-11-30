@@ -1,6 +1,8 @@
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { getExecutor } from '../../config/db.config';
 import type { UserRole } from '../../types/auth.types';
+import type { SortOrder } from '../../types/common.types';
+import { escapeLikePattern } from '../../utils/sql.util';
 
 interface AuditLogRow extends RowDataPacket {
   id: number;
@@ -65,7 +67,7 @@ export interface FindAuditLogsFilters {
   startDate?: Date | string;
   endDate?: Date | string;
   search?: string;
-  sortOrder: 'asc' | 'desc';
+  sortOrder: SortOrder;
 }
 
 export interface FindAuditLogsResult {
@@ -96,10 +98,6 @@ const truncate = (value: string | null | undefined, maxLength: number): string |
   }
   const trimmed = value.trim();
   return trimmed.length > maxLength ? trimmed.slice(0, maxLength) : trimmed;
-};
-
-const escapeLikePattern = (value: string): string => {
-  return value.replace(/[!%_]/g, '!$&');
 };
 
 const parseJsonColumn = (value: unknown): Record<string, unknown> | null => {
@@ -153,7 +151,10 @@ const mapAuditLogRow = (row: AuditLogRow): AuditLogRecord => ({
   createdAt: row.created_at,
 });
 
-export const createAuditLog = async (input: CreateAuditLogInput, connection: PoolConnection | null = null): Promise<number> => {
+export const createAuditLog = async (
+  input: CreateAuditLogInput,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
 
   const [result] = await db.execute<ResultSetHeader>(
@@ -175,7 +176,10 @@ export const createAuditLog = async (input: CreateAuditLogInput, connection: Poo
   return Number(result.insertId);
 };
 
-export const findAuditLogs = async (filters: FindAuditLogsFilters, connection: PoolConnection | null = null): Promise<FindAuditLogsResult> => {
+export const findAuditLogs = async (
+  filters: FindAuditLogsFilters,
+  connection: PoolConnection | null = null,
+): Promise<FindAuditLogsResult> => {
   const db = getExecutor(connection);
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -253,7 +257,10 @@ export const findAuditLogs = async (filters: FindAuditLogsFilters, connection: P
   };
 };
 
-export const findAuditLogById = async (id: number, connection: PoolConnection | null = null): Promise<AuditLogRecord | null> => {
+export const findAuditLogById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<AuditLogRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<AuditLogRow[]>(
     `SELECT ${AUDIT_LOG_SELECT_COLUMNS}
@@ -267,7 +274,10 @@ export const findAuditLogById = async (id: number, connection: PoolConnection | 
   return rows[0] ? mapAuditLogRow(rows[0]) : null;
 };
 
-export const deleteAuditLogById = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+export const deleteAuditLogById = async (
+  id: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     'DELETE FROM audit_logs WHERE id = ?',
@@ -277,7 +287,9 @@ export const deleteAuditLogById = async (id: number, connection: PoolConnection 
   return result.affectedRows;
 };
 
-export const deleteAllAuditLogs = async (connection: PoolConnection | null = null): Promise<number> => {
+export const deleteAllAuditLogs = async (
+  connection: PoolConnection | null = null,
+): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>('DELETE FROM audit_logs');
 
