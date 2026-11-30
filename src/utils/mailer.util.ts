@@ -72,40 +72,47 @@ const escapeHtml = (input: string): string => {
     .replace(/'/g, '&#39;');
 };
 
-export const sendPasswordResetEmail = async (to: string, fullName: string, resetToken: string, expiresInMinutes = 15): Promise<void> => {
+export const sendPasswordResetOtpEmail = async (
+  to: string,
+  fullName: string,
+  otpCode: string,
+  expiresInMinutes = 5,
+): Promise<void> => {
   const safeName = escapeHtml(fullName);
-  const safeToken = escapeHtml(resetToken);
+  const safeOtp = escapeHtml(otpCode);
 
   await sendMail({
     to,
-    subject: 'Password Reset Request - Retail POS',
+    subject: 'Password Reset OTP Code - Retail POS',
     text: [
       `Hello ${fullName},`,
       '',
       'You requested a password reset for your Retail POS account.',
-      `Your reset code/token is: ${resetToken}`,
-      `This token expires in ${expiresInMinutes} minutes.`,
+      `Your 6-digit OTP verification code is: ${otpCode}`,
+      `This OTP code expires in ${expiresInMinutes} minutes.`,
       '',
-      'If you did not request this, you can safely ignore this email.',
+      'Do not share this code with anyone. If you did not request this, you can safely ignore this email.',
     ].join('\n'),
     html: `
-      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #1f2937;">
-        <h2>Password Reset Request</h2>
+      <div style="font-family: Arial, sans-serif; line-height: 1.6; color: #1f2937; max-width: 520px;">
+        <h2>Password Reset Verification Code</h2>
         <p>Hello <strong>${safeName}</strong>,</p>
-        <p>You requested a password reset for your Retail POS account.</p>
-        <p>Use the reset token below (valid for ${expiresInMinutes} minutes):</p>
-        <p style="font-size: 18px; font-weight: bold; letter-spacing: 1px; padding: 12px 16px; background: #f3f4f6; display: inline-block; border-radius: 6px;">
-          ${safeToken}
+        <p>You requested a password reset for your Retail POS account. Enter the 6-digit OTP code below to verify your identity (valid for ${expiresInMinutes} minutes):</p>
+        <p style="font-size: 28px; font-weight: bold; letter-spacing: 6px; padding: 14px 24px; background: #f3f4f6; display: inline-block; border-radius: 8px; margin: 12px 0;">
+          ${safeOtp}
         </p>
-        <p style="color: #6b7280; font-size: 13px;">If you did not request this, please ignore this email.</p>
+        <p style="color: #6b7280; font-size: 13px;">Do not share this OTP code with anyone. If you did not request this, please ignore this email.</p>
       </div>
     `,
   });
 };
 
+export const sendPasswordResetEmail = sendPasswordResetOtpEmail;
+
 export const mailer = {
   verifyMailer,
   sendMail,
+  sendPasswordResetOtpEmail,
   sendPasswordResetEmail,
 };
 

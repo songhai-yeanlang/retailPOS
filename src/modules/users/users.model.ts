@@ -328,7 +328,7 @@ export const resetUserPasswordById = async (id: number, passwordHash: string, co
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `UPDATE users
-     SET password = ?, reset_token = NULL, reset_token_expires = NULL
+     SET password = ?
      WHERE id = ?`,
     [passwordHash, id],
   );

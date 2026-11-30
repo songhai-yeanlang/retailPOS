@@ -10,8 +10,6 @@ interface UserRow extends RowDataPacket {
   password: string;
   role: UserRole;
   is_active: number;
-  reset_token: string | null;
-  reset_token_expires: Date | null;
   created_at: Date;
   updated_at: Date;
 }
@@ -24,6 +22,18 @@ interface RefreshTokenRow extends RowDataPacket {
   created_at: Date;
 }
 
+interface PasswordResetRow extends RowDataPacket {
+  id: number;
+  user_id: number;
+  otp_hash: string | null;
+  reset_token_hash: string | null;
+  attempts: number;
+  expires_at: Date;
+  verified_at: Date | null;
+  is_unexpired: number;
+  created_at: Date;
+}
+
 export interface AuthUserRecord {
   id: number;
   fullName: string;
@@ -32,22 +42,29 @@ export interface AuthUserRecord {
   password: string;
   role: UserRole;
   isActive: boolean;
-  resetToken: string | null;
-  resetTokenExpires: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
 
-export type PublicAuthUser = Omit<
-  AuthUserRecord,
-  'password' | 'resetToken' | 'resetTokenExpires'
->;
+export type PublicAuthUser = Omit<AuthUserRecord, 'password'>;
 
 export interface RefreshTokenRecord {
   id: number;
   userId: number;
   token: string;
   expiresAt: Date;
+  createdAt: Date;
+}
+
+export interface PasswordResetRecord {
+  id: number;
+  userId: number;
+  otpHash: string | null;
+  resetTokenHash: string | null;
+  attempts: number;
+  expiresAt: Date;
+  verifiedAt: Date | null;
+  isUnexpired: boolean;
   createdAt: Date;
 }
 
@@ -59,10 +76,20 @@ const USER_SELECT_COLUMNS = `
   password,
   role,
   is_active,
-  reset_token,
-  reset_token_expires,
   created_at,
   updated_at
+`;
+
+const PASSWORD_RESET_SELECT_COLUMNS = `
+  id,
+  user_id,
+  otp_hash,
+  reset_token_hash,
+  attempts,
+  expires_at,
+  verified_at,
+  (expires_at > NOW()) AS is_unexpired,
+  created_at
 `;
 
 const mapUserRow = (row: UserRow): AuthUserRecord => ({
@@ -73,8 +100,6 @@ const mapUserRow = (row: UserRow): AuthUserRecord => ({
   password: row.password,
   role: row.role,
   isActive: Boolean(row.is_active),
-  resetToken: row.reset_token,
-  resetTokenExpires: row.reset_token_expires,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
 });
@@ -84,6 +109,18 @@ const mapRefreshTokenRow = (row: RefreshTokenRow): RefreshTokenRecord => ({
   userId: Number(row.user_id),
   token: row.token,
   expiresAt: row.expires_at,
+  createdAt: row.created_at,
+});
+
+const mapPasswordResetRow = (row: PasswordResetRow): PasswordResetRecord => ({
+  id: Number(row.id),
+  userId: Number(row.user_id),
+  otpHash: row.otp_hash,
+  resetTokenHash: row.reset_token_hash,
+  attempts: Number(row.attempts),
+  expiresAt: row.expires_at,
+  verifiedAt: row.verified_at,
+  isUnexpired: Boolean(row.is_unexpired),
   createdAt: row.created_at,
 });
 
@@ -123,14 +160,14 @@ export const findUserById = async (id: number, connection: PoolConnection | null
   return rows[0] ? mapUserRow(rows[0]) : null;
 };
 
-export const findUserByResetToken = async (hashedToken: string, connection: PoolConnection | null = null): Promise<AuthUserRecord | null> => {
-  const db = getExecutor(connection);
-  const [rows] = await db.query<UserRow[]>(
+export const findUserByIdForUpdate = async (id: number, connection: PoolConnection): Promise<AuthUserRecord | null> => {
+  const [rows] = await connection.query<UserRow[]>(
     `SELECT ${USER_SELECT_COLUMNS}
      FROM users
-     WHERE reset_token = ? AND reset_token_expires > NOW()
-     LIMIT 1`,
-    [hashedToken],
+     WHERE id = ?
+     LIMIT 1
+     FOR UPDATE`,
+    [id],
   );
   return rows[0] ? mapUserRow(rows[0]) : null;
 };
@@ -146,35 +183,104 @@ export const updateUserPassword = async (userId: number, passwordHash: string, c
   return result.affectedRows;
 };
 
-export const consumeResetTokenAndUpdatePassword = async (userId: number, hashedToken: string, passwordHash: string, connection: PoolConnection | null = null): Promise<number> => {
+export const upsertPasswordResetOtp = async (userId: number, otpHash: string, ttlMinutes: number, connection: PoolConnection | null = null): Promise<number> => {
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
-    `UPDATE users
-     SET password = ?, reset_token = NULL, reset_token_expires = NULL
-     WHERE id = ? AND reset_token = ? AND reset_token_expires > NOW()`,
-    [passwordHash, userId, hashedToken],
+    `INSERT INTO password_resets (user_id, otp_hash, reset_token_hash, attempts, expires_at, verified_at)
+     VALUES (?, ?, NULL, 0, DATE_ADD(NOW(), INTERVAL ? MINUTE), NULL)
+     ON DUPLICATE KEY UPDATE
+       otp_hash = ?,
+       reset_token_hash = NULL,
+       attempts = 0,
+       expires_at = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+       verified_at = NULL,
+       created_at = CURRENT_TIMESTAMP`,
+    [userId, otpHash, ttlMinutes, otpHash, ttlMinutes],
   );
   return result.affectedRows;
 };
 
-export const saveResetToken = async (userId: number, hashedToken: string, expiresAt: Date, connection: PoolConnection | null = null): Promise<number> => {
-  const db = getExecutor(connection);
-  const [result] = await db.execute<ResultSetHeader>(
-    `UPDATE users
-     SET reset_token = ?, reset_token_expires = ?
-     WHERE id = ?`,
-    [hashedToken, expiresAt, userId],
-  );
-  return result.affectedRows;
-};
-
-export const clearResetToken = async (userId: number, connection: PoolConnection | null = null): Promise<number> => {
-  const db = getExecutor(connection);
-  const [result] = await db.execute<ResultSetHeader>(
-    `UPDATE users
-     SET reset_token = NULL, reset_token_expires = NULL
-     WHERE id = ?`,
+export const findPasswordResetByUserIdForUpdate = async (userId: number, connection: PoolConnection): Promise<PasswordResetRecord | null> => {
+  const [rows] = await connection.query<PasswordResetRow[]>(
+    `SELECT ${PASSWORD_RESET_SELECT_COLUMNS}
+     FROM password_resets
+     WHERE user_id = ?
+     LIMIT 1
+     FOR UPDATE`,
     [userId],
+  );
+  return rows[0] ? mapPasswordResetRow(rows[0]) : null;
+};
+
+export const incrementPasswordResetAttempts = async (id: number, connection: PoolConnection | null = null): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    `UPDATE password_resets
+     SET attempts = attempts + 1
+     WHERE id = ?`,
+    [id],
+  );
+  return result.affectedRows;
+};
+
+export const markPasswordResetOtpVerified = async (id: number, resetTokenHash: string, ttlMinutes: number, connection: PoolConnection | null = null): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    `UPDATE password_resets
+     SET otp_hash = NULL,
+         reset_token_hash = ?,
+         verified_at = NOW(),
+         expires_at = DATE_ADD(NOW(), INTERVAL ? MINUTE)
+     WHERE id = ?`,
+    [resetTokenHash, ttlMinutes, id],
+  );
+  return result.affectedRows;
+};
+
+export const findValidPasswordResetByToken = async (resetTokenHash: string, connection: PoolConnection | null = null): Promise<PasswordResetRecord | null> => {
+  const db = getExecutor(connection);
+  const [rows] = await db.query<PasswordResetRow[]>(
+    `SELECT ${PASSWORD_RESET_SELECT_COLUMNS}
+     FROM password_resets
+     WHERE reset_token_hash = ? AND verified_at IS NOT NULL AND expires_at > NOW()
+     LIMIT 1`,
+    [resetTokenHash],
+  );
+  return rows[0] ? mapPasswordResetRow(rows[0]) : null;
+};
+
+export const consumePasswordResetByToken = async (resetTokenHash: string, userId: number, connection: PoolConnection | null = null): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    `DELETE FROM password_resets
+     WHERE user_id = ? AND reset_token_hash = ? AND verified_at IS NOT NULL AND expires_at > NOW()`,
+    [userId, resetTokenHash],
+  );
+  return result.affectedRows;
+};
+
+export const deleteUserPasswordReset = async (userId: number, connection: PoolConnection | null = null): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    'DELETE FROM password_resets WHERE user_id = ?',
+    [userId],
+  );
+  return result.affectedRows;
+};
+
+export const deleteUserPasswordResetIfOtpMatches = async (userId: number, otpHash: string, connection: PoolConnection | null = null): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    'DELETE FROM password_resets WHERE user_id = ? AND otp_hash = ?',
+    [userId, otpHash],
+  );
+  return result.affectedRows;
+};
+
+export const deleteExpiredPasswordResets = async (connection: PoolConnection | null = null): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    'DELETE FROM password_resets WHERE expires_at <= NOW()',
   );
   return result.affectedRows;
 };
@@ -240,11 +346,17 @@ export const authModel = {
   findUserByIdentifier,
   findUserByEmail,
   findUserById,
-  findUserByResetToken,
+  findUserByIdForUpdate,
   updateUserPassword,
-  consumeResetTokenAndUpdatePassword,
-  saveResetToken,
-  clearResetToken,
+  upsertPasswordResetOtp,
+  findPasswordResetByUserIdForUpdate,
+  incrementPasswordResetAttempts,
+  markPasswordResetOtpVerified,
+  findValidPasswordResetByToken,
+  consumePasswordResetByToken,
+  deleteUserPasswordReset,
+  deleteUserPasswordResetIfOtpMatches,
+  deleteExpiredPasswordResets,
   createRefreshToken,
   findValidRefreshToken,
   deleteRefreshToken,

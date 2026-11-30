@@ -63,6 +63,21 @@ export const forgotPasswordSchema: ValidationSchema = {
   }),
 };
 
+export const verifyOtpSchema: ValidationSchema = {
+  body: Joi.object({
+    email: Joi.string().trim().lowercase().email().max(100).required().messages({
+      'string.empty': 'Email is required',
+      'string.email': 'Email must be a valid email address',
+      'any.required': 'Email is required',
+    }),
+    otp: Joi.string().trim().pattern(/^\d{6}$/).required().messages({
+      'string.empty': 'OTP code is required',
+      'string.pattern.base': 'OTP code must be a 6-digit number',
+      'any.required': 'OTP code is required',
+    }),
+  }),
+};
+
 export const resetPasswordSchema: ValidationSchema = {
   body: Joi.object({
     token: Joi.string().trim().min(10).max(255).required().messages({
@@ -75,7 +90,7 @@ export const resetPasswordSchema: ValidationSchema = {
       'string.max': 'New password must not exceed 100 characters',
       'any.required': 'New password is required',
     }),
-  }),
+  }).rename('resetToken', 'token', { ignoreUndefined: true, override: true }),
 };
 
 export const authValidation = {
@@ -84,6 +99,7 @@ export const authValidation = {
   logoutSchema,
   changePasswordSchema,
   forgotPasswordSchema,
+  verifyOtpSchema,
   resetPasswordSchema,
 };
 

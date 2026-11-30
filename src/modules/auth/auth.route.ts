@@ -10,6 +10,7 @@ import {
     logoutSchema,
     refreshTokenSchema,
     resetPasswordSchema,
+    verifyOtpSchema,
 } from './auth.validation';
 
 const router = Router();
@@ -17,6 +18,7 @@ const router = Router();
 router.post('/login', authRateLimiter, validate(loginSchema), authController.login);
 router.post('/refresh', authRateLimiter, validate(refreshTokenSchema), authController.refreshToken);
 router.post('/forgot-password', authRateLimiter, validate(forgotPasswordSchema), authController.forgotPassword);
+router.post('/verify-otp', authRateLimiter, validate(verifyOtpSchema), authController.verifyOtp);
 router.post('/reset-password', authRateLimiter, validate(resetPasswordSchema), authController.resetPassword);
 
 router.get('/me', authenticate, authController.getMe);
