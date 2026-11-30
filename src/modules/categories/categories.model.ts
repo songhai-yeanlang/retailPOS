@@ -15,6 +15,11 @@ interface CountRow extends RowDataPacket {
   total: number;
 }
 
+interface CategoryProductCountRow extends RowDataPacket {
+  category_id: number;
+  product_count: number;
+}
+
 export interface CategoryRecord {
   id: number;
   name: string;
@@ -48,11 +53,10 @@ export interface UpdateCategoryFields {
   description?: string | null;
 }
 
-const CATEGORY_SELECT_COLUMNS = `
+const CATEGORY_BASE_COLUMNS = `
   c.id,
   c.name,
   c.description,
-  (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id) AS product_count,
   c.created_at
 `;
 
@@ -104,8 +108,32 @@ export const findCategories = async (
     return { items: [], total: 0 };
   }
 
+  if (filters.sortBy === 'productCount') {
+    const [rows] = await db.query<CategoryRow[]>(
+      `SELECT
+         ${CATEGORY_BASE_COLUMNS},
+         COALESCE(pc.product_count, 0) AS product_count
+       FROM categories c
+       LEFT JOIN (
+         SELECT category_id, COUNT(*) AS product_count
+         FROM products
+         WHERE category_id IS NOT NULL
+         GROUP BY category_id
+       ) pc ON pc.category_id = c.id
+       ${whereClause}
+       ORDER BY ${orderByClause}
+       LIMIT ? OFFSET ?`,
+      [...params, filters.limit, offset],
+    );
+
+    return {
+      items: rows.map(mapCategoryRow),
+      total,
+    };
+  }
+
   const [rows] = await db.query<CategoryRow[]>(
-    `SELECT ${CATEGORY_SELECT_COLUMNS}
+    `SELECT ${CATEGORY_BASE_COLUMNS}
      FROM categories c
      ${whereClause}
      ORDER BY ${orderByClause}
@@ -113,8 +141,30 @@ export const findCategories = async (
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const ids = rows.map((row) => Number(row.id));
+  const placeholders = ids.map(() => '?').join(', ');
+  const [aggRows] = await db.query<CategoryProductCountRow[]>(
+    `SELECT category_id, COUNT(*) AS product_count
+     FROM products
+     WHERE category_id IN (${placeholders})
+     GROUP BY category_id`,
+    ids,
+  );
+
+  const countByCategoryId = new Map<number, number>();
+  for (const agg of aggRows) {
+    countByCategoryId.set(Number(agg.category_id), Number(agg.product_count ?? 0));
+  }
+
   return {
-    items: rows.map(mapCategoryRow),
+    items: rows.map((row) => ({
+      ...mapCategoryRow(row),
+      productCount: countByCategoryId.get(Number(row.id)) ?? 0,
+    })),
     total,
   };
 };
@@ -125,11 +175,19 @@ export const findCategoryById = async (
 ): Promise<CategoryRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<CategoryRow[]>(
-    `SELECT ${CATEGORY_SELECT_COLUMNS}
+    `SELECT
+       ${CATEGORY_BASE_COLUMNS},
+       COALESCE(pc.product_count, 0) AS product_count
      FROM categories c
+     LEFT JOIN (
+       SELECT category_id, COUNT(*) AS product_count
+       FROM products
+       WHERE category_id = ?
+       GROUP BY category_id
+     ) pc ON pc.category_id = c.id
      WHERE c.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapCategoryRow(rows[0]) : null;

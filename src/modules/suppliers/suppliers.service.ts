@@ -4,7 +4,7 @@ import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import suppliersModel from './suppliers.model';
 import type { SupplierRecord, SupplierSortField, UpdateSupplierFields } from './suppliers.model';
@@ -109,14 +109,22 @@ export const createSupplier = async (
       throw ApiError.conflict('Supplier name already exists');
     }
 
-    const supplierId = await suppliersModel.createSupplier(
-      {
-        name: normalizedName,
-        phone: normalizedPhone,
-        address: normalizedAddress,
-      },
-      connection,
-    );
+    let supplierId: number;
+    try {
+      supplierId = await suppliersModel.createSupplier(
+        {
+          name: normalizedName,
+          phone: normalizedPhone,
+          address: normalizedAddress,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Supplier name already exists');
+      }
+      throw error;
+    }
 
     const created = await suppliersModel.findSupplierById(supplierId, connection);
     if (!created) {
@@ -186,7 +194,14 @@ export const updateSupplier = async (
       return current ?? existing;
     }
 
-    await suppliersModel.updateSupplierById(existing.id, fieldsToUpdate, connection);
+    try {
+      await suppliersModel.updateSupplierById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Supplier name already exists');
+      }
+      throw error;
+    }
 
     const updated = await suppliersModel.findSupplierById(existing.id, connection);
     if (!updated) {

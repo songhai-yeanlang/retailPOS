@@ -18,6 +18,12 @@ interface CountRow extends RowDataPacket {
   total: number;
 }
 
+interface CustomerSalesAggRow extends RowDataPacket {
+  customer_id: number;
+  sales_count: number;
+  total_spent: string | number;
+}
+
 export interface CustomerRecord {
   id: number;
   name: string;
@@ -58,14 +64,12 @@ export interface UpdateCustomerFields {
   address?: string | null;
 }
 
-const CUSTOMER_SELECT_COLUMNS = `
+const CUSTOMER_BASE_COLUMNS = `
   c.id,
   c.name,
   c.phone,
   c.address,
   c.points,
-  (SELECT COUNT(*) FROM sales s WHERE s.customer_id = c.id AND s.status = 'completed') AS sales_count,
-  (SELECT COALESCE(SUM(s.total_amount), 0) FROM sales s WHERE s.customer_id = c.id AND s.status = 'completed') AS total_spent,
   c.created_at
 `;
 
@@ -127,8 +131,36 @@ export const findCustomers = async (
     return { items: [], total: 0 };
   }
 
+  if (filters.sortBy === 'salesCount' || filters.sortBy === 'totalSpent') {
+    const [rows] = await db.query<CustomerRow[]>(
+      `SELECT
+         ${CUSTOMER_BASE_COLUMNS},
+         COALESCE(sa_agg.sales_count, 0) AS sales_count,
+         COALESCE(sa_agg.total_spent, 0) AS total_spent
+       FROM customers c
+       LEFT JOIN (
+         SELECT
+           customer_id,
+           COUNT(*) AS sales_count,
+           COALESCE(SUM(total_amount), 0) AS total_spent
+         FROM sales
+         WHERE customer_id IS NOT NULL AND status = 'completed'
+         GROUP BY customer_id
+       ) sa_agg ON sa_agg.customer_id = c.id
+       ${whereClause}
+       ORDER BY ${orderByClause}
+       LIMIT ? OFFSET ?`,
+      [...params, filters.limit, offset],
+    );
+
+    return {
+      items: rows.map(mapCustomerRow),
+      total,
+    };
+  }
+
   const [rows] = await db.query<CustomerRow[]>(
-    `SELECT ${CUSTOMER_SELECT_COLUMNS}
+    `SELECT ${CUSTOMER_BASE_COLUMNS}
      FROM customers c
      ${whereClause}
      ORDER BY ${orderByClause}
@@ -136,8 +168,40 @@ export const findCustomers = async (
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const ids = rows.map((row) => Number(row.id));
+  const placeholders = ids.map(() => '?').join(', ');
+  const [aggRows] = await db.query<CustomerSalesAggRow[]>(
+    `SELECT
+       customer_id,
+       COUNT(*) AS sales_count,
+       COALESCE(SUM(total_amount), 0) AS total_spent
+     FROM sales
+     WHERE customer_id IN (${placeholders}) AND status = 'completed'
+     GROUP BY customer_id`,
+    ids,
+  );
+
+  const statsByCustomerId = new Map<number, { salesCount: number; totalSpent: number }>();
+  for (const agg of aggRows) {
+    statsByCustomerId.set(Number(agg.customer_id), {
+      salesCount: Number(agg.sales_count ?? 0),
+      totalSpent: Number(agg.total_spent ?? 0),
+    });
+  }
+
   return {
-    items: rows.map(mapCustomerRow),
+    items: rows.map((row) => {
+      const stats = statsByCustomerId.get(Number(row.id));
+      return {
+        ...mapCustomerRow(row),
+        salesCount: stats?.salesCount ?? 0,
+        totalSpent: stats?.totalSpent ?? 0,
+      };
+    }),
     total,
   };
 };
@@ -148,11 +212,23 @@ export const findCustomerById = async (
 ): Promise<CustomerRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<CustomerRow[]>(
-    `SELECT ${CUSTOMER_SELECT_COLUMNS}
+    `SELECT
+       ${CUSTOMER_BASE_COLUMNS},
+       COALESCE(sa_agg.sales_count, 0) AS sales_count,
+       COALESCE(sa_agg.total_spent, 0) AS total_spent
      FROM customers c
+     LEFT JOIN (
+       SELECT
+         customer_id,
+         COUNT(*) AS sales_count,
+         COALESCE(SUM(total_amount), 0) AS total_spent
+       FROM sales
+       WHERE customer_id = ? AND status = 'completed'
+       GROUP BY customer_id
+     ) sa_agg ON sa_agg.customer_id = c.id
      WHERE c.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapCustomerRow(rows[0]) : null;

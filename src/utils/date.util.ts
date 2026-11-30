@@ -120,6 +120,22 @@ export const parseDateOrDefaultNow = (rawDate: string | undefined, fieldLabel = 
   return parsed;
 };
 
+export const formatDateYmdInTimezone = (date: Date, tzOffset: string): string => {
+  let offsetMinutes = 0;
+  if (tzOffset !== 'Z') {
+    const match = /^([+-])(\d{2}):(\d{2})$/.exec(tzOffset);
+    if (match) {
+      const sign = match[1] === '-' ? -1 : 1;
+      offsetMinutes = sign * (Number(match[2]) * 60 + Number(match[3]));
+    }
+  }
+  const shifted = new Date(date.getTime() + offsetMinutes * 60_000);
+  const yyyy = shifted.getUTCFullYear();
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${yyyy}${mm}${dd}`;
+};
+
 export const dateUtil = {
   DATE_ONLY_REGEX,
   ISO_DATETIME_REGEX,
@@ -128,6 +144,7 @@ export const dateUtil = {
   parseDateBoundary,
   resolveDateRange,
   parseDateOrDefaultNow,
+  formatDateYmdInTimezone,
 };
 
 export default dateUtil;

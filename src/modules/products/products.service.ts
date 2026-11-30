@@ -6,6 +6,7 @@ import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
 import { deleteUploadedFile } from '../../utils/file-storage.util';
 import {
+  isDuplicateEntryError,
   isForeignKeyReferenceError,
   normalizeNullableId,
   normalizeNullableText,
@@ -236,21 +237,29 @@ export const createProduct = async (
       }
     }
 
-    const productId = await productsModel.createProduct(
-      {
-        categoryId: normalizedCategoryId,
-        barcode: normalizedBarcode,
-        name: normalizedName,
-        costPrice: input.costPrice,
-        sellPrice: input.sellPrice,
-        stockQty: input.stockQty,
-        alertQty: input.alertQty,
-        unit: normalizedUnit,
-        image: uploadedImagePath,
-        isActive: input.isActive,
-      },
-      connection,
-    );
+    let productId: number;
+    try {
+      productId = await productsModel.createProduct(
+        {
+          categoryId: normalizedCategoryId,
+          barcode: normalizedBarcode,
+          name: normalizedName,
+          costPrice: input.costPrice,
+          sellPrice: input.sellPrice,
+          stockQty: input.stockQty,
+          alertQty: input.alertQty,
+          unit: normalizedUnit,
+          image: uploadedImagePath,
+          isActive: input.isActive,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Product barcode already exists');
+      }
+      throw error;
+    }
 
     const created = await productsModel.findProductById(productId, connection);
     if (!created) {
@@ -386,7 +395,14 @@ export const updateProduct = async (
       return current ?? existing;
     }
 
-    await productsModel.updateProductById(existing.id, fieldsToUpdate, connection);
+    try {
+      await productsModel.updateProductById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Product barcode already exists');
+      }
+      throw error;
+    }
 
     const refreshed = await productsModel.findProductById(existing.id, connection);
     if (!refreshed) {

@@ -21,6 +21,11 @@ interface CountRow extends RowDataPacket {
   total: number;
 }
 
+interface PaymentSalesCountRow extends RowDataPacket {
+  payment_method_id: number;
+  sales_count: number;
+}
+
 export interface PaymentMethodRecord {
   id: number;
   name: string;
@@ -68,7 +73,7 @@ export interface UpdatePaymentMethodFields {
   isActive?: boolean;
 }
 
-const PAYMENT_METHOD_SELECT_COLUMNS = `
+const PAYMENT_METHOD_BASE_COLUMNS = `
   pm.id,
   pm.name,
   pm.type,
@@ -76,7 +81,6 @@ const PAYMENT_METHOD_SELECT_COLUMNS = `
   pm.account_number,
   pm.qr_image,
   pm.is_active,
-  (SELECT COUNT(*) FROM sales s WHERE s.payment_method_id = pm.id) AS sales_count,
   pm.created_at
 `;
 
@@ -145,8 +149,31 @@ export const findPaymentMethods = async (
     return { items: [], total: 0 };
   }
 
+  if (filters.sortBy === 'salesCount') {
+    const [rows] = await db.query<PaymentMethodRow[]>(
+      `SELECT
+         ${PAYMENT_METHOD_BASE_COLUMNS},
+         COALESCE(sa_agg.sales_count, 0) AS sales_count
+       FROM payment_methods pm
+       LEFT JOIN (
+         SELECT payment_method_id, COUNT(*) AS sales_count
+         FROM sales
+         GROUP BY payment_method_id
+       ) sa_agg ON sa_agg.payment_method_id = pm.id
+       ${whereClause}
+       ORDER BY ${orderByClause}
+       LIMIT ? OFFSET ?`,
+      [...params, filters.limit, offset],
+    );
+
+    return {
+      items: rows.map(mapPaymentMethodRow),
+      total,
+    };
+  }
+
   const [rows] = await db.query<PaymentMethodRow[]>(
-    `SELECT ${PAYMENT_METHOD_SELECT_COLUMNS}
+    `SELECT ${PAYMENT_METHOD_BASE_COLUMNS}
      FROM payment_methods pm
      ${whereClause}
      ORDER BY ${orderByClause}
@@ -154,8 +181,30 @@ export const findPaymentMethods = async (
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const ids = rows.map((row) => Number(row.id));
+  const placeholders = ids.map(() => '?').join(', ');
+  const [aggRows] = await db.query<PaymentSalesCountRow[]>(
+    `SELECT payment_method_id, COUNT(*) AS sales_count
+     FROM sales
+     WHERE payment_method_id IN (${placeholders})
+     GROUP BY payment_method_id`,
+    ids,
+  );
+
+  const countByPaymentId = new Map<number, number>();
+  for (const agg of aggRows) {
+    countByPaymentId.set(Number(agg.payment_method_id), Number(agg.sales_count ?? 0));
+  }
+
   return {
-    items: rows.map(mapPaymentMethodRow),
+    items: rows.map((row) => ({
+      ...mapPaymentMethodRow(row),
+      salesCount: countByPaymentId.get(Number(row.id)) ?? 0,
+    })),
     total,
   };
 };
@@ -166,11 +215,19 @@ export const findPaymentMethodById = async (
 ): Promise<PaymentMethodRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<PaymentMethodRow[]>(
-    `SELECT ${PAYMENT_METHOD_SELECT_COLUMNS}
+    `SELECT
+       ${PAYMENT_METHOD_BASE_COLUMNS},
+       COALESCE(sa_agg.sales_count, 0) AS sales_count
      FROM payment_methods pm
+     LEFT JOIN (
+       SELECT payment_method_id, COUNT(*) AS sales_count
+       FROM sales
+       WHERE payment_method_id = ?
+       GROUP BY payment_method_id
+     ) sa_agg ON sa_agg.payment_method_id = pm.id
      WHERE pm.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapPaymentMethodRow(rows[0]) : null;

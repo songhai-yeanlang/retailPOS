@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import { withTransaction } from '../../config/db.config';
+import env from '../../config/env.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { parseDateOrDefaultNow, resolveDateRange } from '../../utils/date.util';
+import { formatDateYmdInTimezone, parseDateOrDefaultNow, resolveDateRange } from '../../utils/date.util';
 import { toCents } from '../../utils/money.util';
-import { normalizeNullableId, normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableId, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import productsService from '../products/products.service';
 import suppliersService from '../suppliers/suppliers.service';
@@ -61,14 +62,10 @@ export interface UpdatePurchaseStatusInput {
 }
 
 const generateReferenceNo = async (connection: PoolConnection): Promise<string> => {
-  const now = new Date();
-  const yyyy = now.getFullYear();
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const datePart = `${yyyy}${mm}${dd}`;
+  const datePart = formatDateYmdInTimezone(new Date(), env.db.timezone);
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const randomPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const randomPart = crypto.randomBytes(4).toString('hex').toUpperCase();
     const candidate = `PO-${datePart}-${randomPart}`;
     const existing = await purchasesModel.findPurchaseByReferenceNo(candidate, connection);
     if (!existing) {
@@ -210,15 +207,11 @@ export const createPurchase = async (
       await suppliersService.ensureSupplierExists(normalizedSupplierId, connection);
     }
 
-    let referenceNo: string;
     if (normalizedRef !== null) {
       const duplicateRef = await purchasesModel.findPurchaseByReferenceNo(normalizedRef, connection);
       if (duplicateRef) {
         throw ApiError.conflict('Purchase reference number already exists');
       }
-      referenceNo = normalizedRef;
-    } else {
-      referenceNo = await generateReferenceNo(connection);
     }
 
     // Lock products in canonical ID order to prevent deadlocks and validate existence/overflow
@@ -237,18 +230,40 @@ export const createPurchase = async (
       lockedProducts.set(productId, { stockQty: product.stockQty, name: product.name });
     }
 
-    const purchaseId = await purchasesModel.createPurchase(
-      {
-        referenceNo,
-        supplierId: normalizedSupplierId,
-        userId: actor.id,
-        totalAmount,
-        status: input.status,
-        note: normalizedNote,
-        purchaseDate,
-      },
-      connection,
-    );
+    let purchaseId: number | null = null;
+    const maxAttempts = normalizedRef !== null ? 1 : 5;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const referenceNo = normalizedRef ?? (await generateReferenceNo(connection));
+      try {
+        purchaseId = await purchasesModel.createPurchase(
+          {
+            referenceNo,
+            supplierId: normalizedSupplierId,
+            userId: actor.id,
+            totalAmount,
+            status: input.status,
+            note: normalizedNote,
+            purchaseDate,
+          },
+          connection,
+        );
+        break;
+      } catch (error: unknown) {
+        if (isDuplicateEntryError(error)) {
+          if (normalizedRef !== null) {
+            throw ApiError.conflict('Purchase reference number already exists');
+          }
+          if (attempt < maxAttempts - 1) {
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+
+    if (purchaseId === null) {
+      throw ApiError.internal('Failed to generate unique purchase reference number');
+    }
 
     await purchasesModel.createPurchaseItems(purchaseId, preparedItems, connection);
 

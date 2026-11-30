@@ -2,7 +2,7 @@ import type { PoolConnection } from 'mysql2/promise';
 import { withTransaction } from '../../config/db.config';
 import type { RequestMetadata } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import settingsModel from './settings.model';
 import type { SettingsRecord, UpdateSettingsFields } from './settings.model';
@@ -68,19 +68,27 @@ export const updateSettings = async (
         throw ApiError.badRequest('Shop name is required when initializing shop settings');
       }
 
-      const newId = await settingsModel.createSettings(
-        {
-          shopName: normalizedShopName,
-          phone: normalizedPhone ?? null,
-          address: normalizedAddress ?? null,
-          exchangeRate: input.exchangeRate ?? DEFAULT_EXCHANGE_RATE,
-          receiptFooter:
-            normalizedReceiptFooter !== undefined
-              ? normalizedReceiptFooter
-              : DEFAULT_RECEIPT_FOOTER,
-        },
-        connection,
-      );
+      let newId: number;
+      try {
+        newId = await settingsModel.createSettings(
+          {
+            shopName: normalizedShopName,
+            phone: normalizedPhone ?? null,
+            address: normalizedAddress ?? null,
+            exchangeRate: input.exchangeRate ?? DEFAULT_EXCHANGE_RATE,
+            receiptFooter:
+              normalizedReceiptFooter !== undefined
+                ? normalizedReceiptFooter
+                : DEFAULT_RECEIPT_FOOTER,
+          },
+          connection,
+        );
+      } catch (error: unknown) {
+        if (isDuplicateEntryError(error)) {
+          throw ApiError.conflict('Shop settings were already initialized concurrently. Please retry.');
+        }
+        throw error;
+      }
 
       const created = await settingsModel.findSettingsById(newId, connection);
       if (!created) {

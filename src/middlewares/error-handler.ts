@@ -82,6 +82,13 @@ const mapKnownError = (error: unknown): ApiError | null => {
       case 'ER_TRUNCATED_WRONG_VALUE':
       case 'ER_TRUNCATED_WRONG_VALUE_FOR_FIELD':
         return ApiError.badRequest('Invalid value format provided');
+      case 'ER_CHECK_CONSTRAINT_VIOLATED':
+        return ApiError.badRequest('One or more values violate allowed database constraints');
+      case 'ER_LOCK_DEADLOCK':
+      case 'ER_LOCK_WAIT_TIMEOUT':
+        return ApiError.serviceUnavailable(
+          'Database is busy handling a concurrent request. Please try again.',
+        );
       default:
         return null;
     }

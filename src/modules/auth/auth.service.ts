@@ -10,7 +10,7 @@ import type { RequestMetadata } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
 import logger from '../../utils/logger.util';
 import mailer from '../../utils/mailer.util';
-import { normalizeNullableEmail } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableEmail } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import authModel from './auth.model';
 import type { AuthUserRecord, PublicAuthUser, UpdateProfileFields } from './auth.model';
@@ -500,7 +500,14 @@ export const updateMe = async (
       return sanitizeUser(existing);
     }
 
-    await authModel.updateUserProfileById(existing.id, fieldsToUpdate, connection);
+    try {
+      await authModel.updateUserProfileById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Email already exists');
+      }
+      throw error;
+    }
 
     if (fieldsToUpdate.email !== undefined) {
       await authModel.deleteUserPasswordReset(existing.id, connection);

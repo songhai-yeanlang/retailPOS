@@ -4,7 +4,7 @@ import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import customersModel from './customers.model';
 import type { CustomerRecord, CustomerSortField, UpdateCustomerFields } from './customers.model';
@@ -162,15 +162,23 @@ export const createCustomer = async (
       }
     }
 
-    const customerId = await customersModel.createCustomer(
-      {
-        name: normalizedName,
-        phone: normalizedPhone,
-        address: normalizedAddress,
-        points: initialPoints,
-      },
-      connection,
-    );
+    let customerId: number;
+    try {
+      customerId = await customersModel.createCustomer(
+        {
+          name: normalizedName,
+          phone: normalizedPhone,
+          address: normalizedAddress,
+          points: initialPoints,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Customer phone number already exists');
+      }
+      throw error;
+    }
 
     const created = await customersModel.findCustomerById(customerId, connection);
     if (!created) {
@@ -240,7 +248,14 @@ export const updateCustomer = async (
       return current ?? existing;
     }
 
-    await customersModel.updateCustomerById(existing.id, fieldsToUpdate, connection);
+    try {
+      await customersModel.updateCustomerById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Customer phone number already exists');
+      }
+      throw error;
+    }
 
     const updated = await customersModel.findCustomerById(existing.id, connection);
     if (!updated) {

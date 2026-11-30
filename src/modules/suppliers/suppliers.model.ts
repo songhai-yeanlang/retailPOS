@@ -16,6 +16,11 @@ interface CountRow extends RowDataPacket {
   total: number;
 }
 
+interface SupplierPurchaseCountRow extends RowDataPacket {
+  supplier_id: number;
+  purchase_count: number;
+}
+
 export interface SupplierRecord {
   id: number;
   name: string;
@@ -52,12 +57,11 @@ export interface UpdateSupplierFields {
   address?: string | null;
 }
 
-const SUPPLIER_SELECT_COLUMNS = `
+const SUPPLIER_BASE_COLUMNS = `
   s.id,
   s.name,
   s.phone,
   s.address,
-  (SELECT COUNT(*) FROM purchases p WHERE p.supplier_id = s.id) AS purchase_count,
   s.created_at
 `;
 
@@ -110,8 +114,32 @@ export const findSuppliers = async (
     return { items: [], total: 0 };
   }
 
+  if (filters.sortBy === 'purchaseCount') {
+    const [rows] = await db.query<SupplierRow[]>(
+      `SELECT
+         ${SUPPLIER_BASE_COLUMNS},
+         COALESCE(pu_agg.purchase_count, 0) AS purchase_count
+       FROM suppliers s
+       LEFT JOIN (
+         SELECT supplier_id, COUNT(*) AS purchase_count
+         FROM purchases
+         WHERE supplier_id IS NOT NULL
+         GROUP BY supplier_id
+       ) pu_agg ON pu_agg.supplier_id = s.id
+       ${whereClause}
+       ORDER BY ${orderByClause}
+       LIMIT ? OFFSET ?`,
+      [...params, filters.limit, offset],
+    );
+
+    return {
+      items: rows.map(mapSupplierRow),
+      total,
+    };
+  }
+
   const [rows] = await db.query<SupplierRow[]>(
-    `SELECT ${SUPPLIER_SELECT_COLUMNS}
+    `SELECT ${SUPPLIER_BASE_COLUMNS}
      FROM suppliers s
      ${whereClause}
      ORDER BY ${orderByClause}
@@ -119,8 +147,30 @@ export const findSuppliers = async (
     [...params, filters.limit, offset],
   );
 
+  if (rows.length === 0) {
+    return { items: [], total };
+  }
+
+  const ids = rows.map((row) => Number(row.id));
+  const placeholders = ids.map(() => '?').join(', ');
+  const [aggRows] = await db.query<SupplierPurchaseCountRow[]>(
+    `SELECT supplier_id, COUNT(*) AS purchase_count
+     FROM purchases
+     WHERE supplier_id IN (${placeholders})
+     GROUP BY supplier_id`,
+    ids,
+  );
+
+  const countBySupplierId = new Map<number, number>();
+  for (const agg of aggRows) {
+    countBySupplierId.set(Number(agg.supplier_id), Number(agg.purchase_count ?? 0));
+  }
+
   return {
-    items: rows.map(mapSupplierRow),
+    items: rows.map((row) => ({
+      ...mapSupplierRow(row),
+      purchaseCount: countBySupplierId.get(Number(row.id)) ?? 0,
+    })),
     total,
   };
 };
@@ -131,11 +181,19 @@ export const findSupplierById = async (
 ): Promise<SupplierRecord | null> => {
   const db = getExecutor(connection);
   const [rows] = await db.query<SupplierRow[]>(
-    `SELECT ${SUPPLIER_SELECT_COLUMNS}
+    `SELECT
+       ${SUPPLIER_BASE_COLUMNS},
+       COALESCE(pu_agg.purchase_count, 0) AS purchase_count
      FROM suppliers s
+     LEFT JOIN (
+       SELECT supplier_id, COUNT(*) AS purchase_count
+       FROM purchases
+       WHERE supplier_id = ?
+       GROUP BY supplier_id
+     ) pu_agg ON pu_agg.supplier_id = s.id
      WHERE s.id = ?
      LIMIT 1`,
-    [id],
+    [id, id],
   );
 
   return rows[0] ? mapSupplierRow(rows[0]) : null;

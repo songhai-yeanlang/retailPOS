@@ -4,7 +4,7 @@ import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser, UserRole } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { isForeignKeyReferenceError, normalizeNullableEmail } from '../../utils/sql.util';
+import { isDuplicateEntryError, isForeignKeyReferenceError, normalizeNullableEmail } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import authService from '../auth/auth.service';
 import usersModel from './users.model';
@@ -142,17 +142,25 @@ export const createUser = async (
       }
     }
 
-    const userId = await usersModel.createUser(
-      {
-        fullName: normalizedFullName,
-        username: normalizedUsername,
-        email: normalizedEmail,
-        passwordHash,
-        role: input.role,
-        isActive: input.isActive,
-      },
-      connection,
-    );
+    let userId: number;
+    try {
+      userId = await usersModel.createUser(
+        {
+          fullName: normalizedFullName,
+          username: normalizedUsername,
+          email: normalizedEmail,
+          passwordHash,
+          role: input.role,
+          isActive: input.isActive,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Username or email already exists');
+      }
+      throw error;
+    }
 
     const created = await usersModel.findUserById(userId, connection);
     if (!created) {
@@ -264,7 +272,14 @@ export const updateUser = async (
       return existing;
     }
 
-    await usersModel.updateUserById(existing.id, fieldsToUpdate, connection);
+    try {
+      await usersModel.updateUserById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Username or email already exists');
+      }
+      throw error;
+    }
 
     if (fieldsToUpdate.isActive === false || fieldsToUpdate.role !== undefined) {
       await authService.revokeAllUserSessions(existing.id, connection);

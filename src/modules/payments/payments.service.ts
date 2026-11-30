@@ -5,7 +5,7 @@ import type { AuthUser } from '../../types/auth.types';
 import type { PaymentMethodType, RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
 import { deleteUploadedFile } from '../../utils/file-storage.util';
-import { isForeignKeyReferenceError, normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, isForeignKeyReferenceError, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import paymentsModel from './payments.model';
 import type {
@@ -136,17 +136,25 @@ export const createPaymentMethod = async (
       throw ApiError.conflict('Payment method name already exists');
     }
 
-    const methodId = await paymentsModel.createPaymentMethod(
-      {
-        name: normalizedName,
-        type: input.type,
-        accountName: normalizedAccountName,
-        accountNumber: normalizedAccountNumber,
-        qrImage: uploadedQrPath,
-        isActive: input.isActive,
-      },
-      connection,
-    );
+    let methodId: number;
+    try {
+      methodId = await paymentsModel.createPaymentMethod(
+        {
+          name: normalizedName,
+          type: input.type,
+          accountName: normalizedAccountName,
+          accountNumber: normalizedAccountNumber,
+          qrImage: uploadedQrPath,
+          isActive: input.isActive,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Payment method name already exists');
+      }
+      throw error;
+    }
 
     const created = await paymentsModel.findPaymentMethodById(methodId, connection);
     if (!created) {
@@ -246,7 +254,14 @@ export const updatePaymentMethod = async (
       return current ?? existing;
     }
 
-    await paymentsModel.updatePaymentMethodById(existing.id, fieldsToUpdate, connection);
+    try {
+      await paymentsModel.updatePaymentMethodById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Payment method name already exists');
+      }
+      throw error;
+    }
 
     const refreshed = await paymentsModel.findPaymentMethodById(existing.id, connection);
     if (!refreshed) {

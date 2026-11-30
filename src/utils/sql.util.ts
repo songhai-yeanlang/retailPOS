@@ -4,11 +4,24 @@ export const escapeLikePattern = (value: string): string => {
   return value.replace(/[!%_]/g, '!$&');
 };
 
-export const isForeignKeyReferenceError = (error: unknown): boolean => {
-  if (typeof error !== 'object' || error === null || !('code' in error)) {
-    return false;
+const getMySqlErrorCode = (error: unknown): string | null => {
+  if (typeof error !== 'object' || error === null || !('code' in error) || typeof error.code !== 'string') {
+    return null;
   }
-  return error.code === 'ER_ROW_IS_REFERENCED' || error.code === 'ER_ROW_IS_REFERENCED_2';
+  return error.code;
+};
+
+export const isForeignKeyReferenceError = (error: unknown): boolean => {
+  const code = getMySqlErrorCode(error);
+  return code === 'ER_ROW_IS_REFERENCED' || code === 'ER_ROW_IS_REFERENCED_2';
+};
+
+export const isDuplicateEntryError = (error: unknown): boolean => {
+  return getMySqlErrorCode(error) === 'ER_DUP_ENTRY';
+};
+
+export const isDeadlockError = (error: unknown): boolean => {
+  return getMySqlErrorCode(error) === 'ER_LOCK_DEADLOCK';
 };
 
 export const normalizeNullableText = (value: string | null | undefined): string | null | undefined => {
@@ -55,6 +68,8 @@ export const normalizeOptionalNullableId = (
 export const sqlUtil = {
   escapeLikePattern,
   isForeignKeyReferenceError,
+  isDuplicateEntryError,
+  isDeadlockError,
   normalizeNullableText,
   normalizeNullableEmail,
   normalizeNullableId,

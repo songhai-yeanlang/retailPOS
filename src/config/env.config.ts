@@ -62,6 +62,29 @@ const parseJwtDurationEnv = (key: string, fallback: string): string | number => 
   return value;
 };
 
+const DB_TIMEZONE_PATTERN = /^(?:Z|([+-])(0\d|1[0-4]):([0-5]\d))$/;
+
+const parseDbTimezoneEnv = (key: string, fallback: string): { mysql2Timezone: string; sqlTimezone: string } => {
+  const value = getOptionalEnv(key, fallback);
+  const match = DB_TIMEZONE_PATTERN.exec(value);
+  if (!match) {
+    throw new Error(
+      `Environment variable ${key} must be "Z" or an offset like "+07:00" or "-05:00", received "${value}"`,
+    );
+  }
+  if (value === 'Z') {
+    return { mysql2Timezone: 'Z', sqlTimezone: '+00:00' };
+  }
+  const hours = Number(match[2]);
+  const minutes = Number(match[3]);
+  if (hours === 14 && minutes > 0) {
+    throw new Error(
+      `Environment variable ${key} offset must be between "-14:00" and "+14:00", received "${value}"`,
+    );
+  }
+  return { mysql2Timezone: value, sqlTimezone: value };
+};
+
 const parseNodeEnv = (raw: string | undefined): NodeEnv => {
   if (raw === 'production' || raw === 'test' || raw === 'development') {
     return raw;
@@ -117,6 +140,8 @@ const jwtRefreshSecret =
     ? rawRefreshSecret
     : crypto.createHash('sha256').update(`${jwtSecret}:retail-pos-refresh`).digest('hex');
 
+const dbTimezone = parseDbTimezoneEnv('DB_TIMEZONE', '+07:00');
+
 export const env = {
   nodeEnv,
   isDevelopment: nodeEnv === 'development',
@@ -138,6 +163,8 @@ export const env = {
     password: process.env.DB_PASSWORD ?? '',
     name: getRequiredEnv('DB_NAME'),
     connectionLimit: parseNumberEnv('DB_CONNECTION_LIMIT', 10),
+    timezone: dbTimezone.mysql2Timezone,
+    sqlTimezone: dbTimezone.sqlTimezone,
   },
 
   jwt: {

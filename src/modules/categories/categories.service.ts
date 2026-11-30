@@ -4,7 +4,7 @@ import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import categoriesModel from './categories.model';
 import type { CategoryRecord, CategorySortField, UpdateCategoryFields } from './categories.model';
@@ -105,13 +105,21 @@ export const createCategory = async (
       throw ApiError.conflict('Category name already exists');
     }
 
-    const categoryId = await categoriesModel.createCategory(
-      {
-        name: normalizedName,
-        description: normalizedDescription,
-      },
-      connection,
-    );
+    let categoryId: number;
+    try {
+      categoryId = await categoriesModel.createCategory(
+        {
+          name: normalizedName,
+          description: normalizedDescription,
+        },
+        connection,
+      );
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Category name already exists');
+      }
+      throw error;
+    }
 
     const created = await categoriesModel.findCategoryById(categoryId, connection);
     if (!created) {
@@ -176,7 +184,14 @@ export const updateCategory = async (
       return current ?? existing;
     }
 
-    await categoriesModel.updateCategoryById(existing.id, fieldsToUpdate, connection);
+    try {
+      await categoriesModel.updateCategoryById(existing.id, fieldsToUpdate, connection);
+    } catch (error: unknown) {
+      if (isDuplicateEntryError(error)) {
+        throw ApiError.conflict('Category name already exists');
+      }
+      throw error;
+    }
 
     const updated = await categoriesModel.findCategoryById(existing.id, connection);
     if (!updated) {

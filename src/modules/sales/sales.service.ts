@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import type { PoolConnection } from 'mysql2/promise';
 import { withTransaction } from '../../config/db.config';
+import env from '../../config/env.config';
 import type { PaginationMeta } from '../../types/api.types';
 import type { AuthUser } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
-import { resolveDateRange } from '../../utils/date.util';
+import { formatDateYmdInTimezone, resolveDateRange } from '../../utils/date.util';
 import { toCents } from '../../utils/money.util';
-import { normalizeNullableId, normalizeNullableText } from '../../utils/sql.util';
+import { isDuplicateEntryError, normalizeNullableId, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import customersService from '../customers/customers.service';
 import paymentsService from '../payments/payments.service';
@@ -65,14 +66,10 @@ export interface UpdateSaleStatusInput {
 }
 
 const generateInvoiceNo = async (connection: PoolConnection): Promise<string> => {
-  const now = new Date();
-  const yyyy = now.getFullYear();
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const datePart = `${yyyy}${mm}${dd}`;
+  const datePart = formatDateYmdInTimezone(new Date(), env.db.timezone);
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const randomPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const randomPart = crypto.randomBytes(4).toString('hex').toUpperCase();
     const candidate = `INV-${datePart}-${randomPart}`;
     const exists = await salesModel.existsSaleByInvoiceNo(candidate, connection);
     if (!exists) {
@@ -291,27 +288,41 @@ export const createSale = async (
     const changeAmount = changeAmountCents / 100;
 
     const exchangeRate = await settingsService.getEffectiveExchangeRate(connection);
-    const invoiceNo = await generateInvoiceNo(connection);
 
-    const saleId = await salesModel.createSale(
-      {
-        invoiceNo,
-        userId: actor.id,
-        customerId: normalizedCustomerId,
-        paymentMethodId: paymentMethod.id,
-        paymentRef: normalizedPaymentRef,
-        subtotal,
-        discount,
-        tax,
-        totalAmount,
-        paidAmount,
-        changeAmount,
-        exchangeRate,
-        status: 'completed',
-        note: normalizedNote,
-      },
-      connection,
-    );
+    let saleId: number | null = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const invoiceNo = await generateInvoiceNo(connection);
+      try {
+        saleId = await salesModel.createSale(
+          {
+            invoiceNo,
+            userId: actor.id,
+            customerId: normalizedCustomerId,
+            paymentMethodId: paymentMethod.id,
+            paymentRef: normalizedPaymentRef,
+            subtotal,
+            discount,
+            tax,
+            totalAmount,
+            paidAmount,
+            changeAmount,
+            exchangeRate,
+            status: 'completed',
+            note: normalizedNote,
+          },
+          connection,
+        );
+        break;
+      } catch (error: unknown) {
+        if (!isDuplicateEntryError(error) || attempt === 4) {
+          throw error;
+        }
+      }
+    }
+
+    if (saleId === null) {
+      throw ApiError.internal('Failed to generate unique invoice number');
+    }
 
     await salesModel.createSaleItems(saleId, preparedItems, connection);
 
