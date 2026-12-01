@@ -13,8 +13,12 @@ import type {
 
 export const listProducts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const query = req.query as unknown as ListProductsQuery;
-    const { items, pagination } = await productsService.listProducts(query);
+    const { items, pagination } = await productsService.listProducts(query, req.user);
 
     res.status(200).json({
       success: true,
@@ -29,8 +33,12 @@ export const listProducts = async (req: Request, res: Response, next: NextFuncti
 
 export const listLowStockProducts = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const query = req.query as unknown as ListLowStockProductsQuery;
-    const { items, pagination } = await productsService.listLowStockProducts(query);
+    const { items, pagination } = await productsService.listLowStockProducts(query, req.user);
 
     res.status(200).json({
       success: true,
@@ -45,8 +53,12 @@ export const listLowStockProducts = async (req: Request, res: Response, next: Ne
 
 export const getProductById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const id = Number(req.params.id);
-    const data = await productsService.getProductById(id);
+    const data = await productsService.getProductById(id, req.user);
 
     res.status(200).json({
       success: true,
@@ -60,8 +72,12 @@ export const getProductById = async (req: Request, res: Response, next: NextFunc
 
 export const getProductByBarcode = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const barcode = String(req.params.barcode);
-    const data = await productsService.getProductByBarcode(barcode);
+    const data = await productsService.getProductByBarcode(barcode, req.user);
 
     res.status(200).json({
       success: true,

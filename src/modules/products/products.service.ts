@@ -21,6 +21,7 @@ export const MAX_TOTAL_STOCK = 2147483647;
 
 export type StockAdjustmentAction = 'add' | 'deduct' | 'set';
 export type { ProductRecord };
+export type PublicProductRecord = ProductRecord | Omit<ProductRecord, 'costPrice'>;
 
 export interface ListProductsQuery {
   page: number;
@@ -42,7 +43,7 @@ export interface ListLowStockProductsQuery {
 }
 
 export interface PaginatedProductsResult {
-  items: ProductRecord[];
+  items: PublicProductRecord[];
   pagination: PaginationMeta;
 }
 
@@ -129,7 +130,23 @@ export const setProductStockAndCostInTx = async (
   await productsModel.updateProductStockAndCostById(productId, nextStockQty, latestCostPrice, connection);
 };
 
-export const listProducts = async (query: ListProductsQuery): Promise<PaginatedProductsResult> => {
+const sanitizeProductForActor = (product: ProductRecord, actor?: AuthUser): PublicProductRecord => {
+  if (actor?.role !== 'cashier') {
+    return product;
+  }
+
+  const { costPrice: _costPrice, ...rest } = product;
+  return rest;
+};
+
+export const listProducts = async (
+  query: ListProductsQuery,
+  actor?: AuthUser,
+): Promise<PaginatedProductsResult> => {
+  if (actor?.role === 'cashier' && query.sortBy === 'costPrice') {
+    throw ApiError.forbidden('Cashiers cannot sort products by cost price');
+  }
+
   const { items, total } = await productsModel.findProducts({
     page: query.page,
     limit: query.limit,
@@ -145,7 +162,7 @@ export const listProducts = async (query: ListProductsQuery): Promise<PaginatedP
   const totalPages = total === 0 ? 0 : Math.ceil(total / query.limit);
 
   return {
-    items,
+    items: items.map((item) => sanitizeProductForActor(item, actor)),
     pagination: {
       page: query.page,
       limit: query.limit,
@@ -155,29 +172,38 @@ export const listProducts = async (query: ListProductsQuery): Promise<PaginatedP
   };
 };
 
-export const listLowStockProducts = async (query: ListLowStockProductsQuery): Promise<PaginatedProductsResult> => {
-  return listProducts({
-    page: query.page,
-    limit: query.limit,
-    categoryId: query.categoryId,
-    isActive: true,
-    lowStock: true,
-    search: query.search,
-    sortBy: 'stockQty',
-    sortOrder: 'asc',
-  });
+export const listLowStockProducts = async (
+  query: ListLowStockProductsQuery,
+  actor?: AuthUser,
+): Promise<PaginatedProductsResult> => {
+  return listProducts(
+    {
+      page: query.page,
+      limit: query.limit,
+      categoryId: query.categoryId,
+      isActive: true,
+      lowStock: true,
+      search: query.search,
+      sortBy: 'stockQty',
+      sortOrder: 'asc',
+    },
+    actor,
+  );
 };
 
-export const getProductById = async (id: number): Promise<ProductRecord> => {
+export const getProductById = async (id: number, actor?: AuthUser): Promise<PublicProductRecord> => {
   const product = await productsModel.findProductById(id);
   if (!product) {
     throw ApiError.notFound('Product not found');
   }
 
-  return product;
+  return sanitizeProductForActor(product, actor);
 };
 
-export const getProductByBarcode = async (barcode: string): Promise<ProductRecord> => {
+export const getProductByBarcode = async (
+  barcode: string,
+  actor?: AuthUser,
+): Promise<PublicProductRecord> => {
   const normalizedBarcode = barcode.trim();
   if (!normalizedBarcode) {
     throw ApiError.badRequest('Barcode is required');
@@ -188,7 +214,7 @@ export const getProductByBarcode = async (barcode: string): Promise<ProductRecor
     throw ApiError.notFound('Product not found');
   }
 
-  return product;
+  return sanitizeProductForActor(product, actor);
 };
 
 export const createProduct = async (

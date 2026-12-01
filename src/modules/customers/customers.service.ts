@@ -70,34 +70,54 @@ export const lockCustomerForCheckout = async (
   return customer;
 };
 
+export interface ReverseLoyaltyPointsResult {
+  requestedPoints: number;
+  reversedPoints: number;
+  shortfallPoints: number;
+}
+
 export const awardLoyaltyPointsInTx = async (
   customerId: number,
   currentPoints: number,
   earnedPoints: number,
   connection: PoolConnection,
-): Promise<void> => {
+): Promise<number> => {
   if (earnedPoints <= 0) {
-    return;
+    return 0;
   }
   const nextPoints = Math.min(MAX_TOTAL_POINTS, currentPoints + earnedPoints);
-  if (nextPoints !== currentPoints) {
+  const awardedPoints = Math.max(0, nextPoints - currentPoints);
+  if (awardedPoints > 0) {
     await customersModel.updateCustomerPointsById(customerId, nextPoints, connection);
   }
+  return awardedPoints;
 };
 
 export const reverseLoyaltyPointsInTx = async (
   customerId: number,
   pointsToReverse: number,
   connection: PoolConnection,
-): Promise<void> => {
+): Promise<ReverseLoyaltyPointsResult> => {
   if (pointsToReverse <= 0) {
-    return;
+    return { requestedPoints: 0, reversedPoints: 0, shortfallPoints: 0 };
   }
   const customer = await customersModel.findCustomerByIdForUpdate(customerId, connection);
-  if (customer && customer.points > 0) {
-    const nextPoints = Math.max(0, customer.points - pointsToReverse);
-    await customersModel.updateCustomerPointsById(customer.id, nextPoints, connection);
+  if (!customer || customer.points <= 0) {
+    return {
+      requestedPoints: pointsToReverse,
+      reversedPoints: 0,
+      shortfallPoints: pointsToReverse,
+    };
   }
+  const reversedPoints = Math.min(customer.points, pointsToReverse);
+  const nextPoints = customer.points - reversedPoints;
+  await customersModel.updateCustomerPointsById(customer.id, nextPoints, connection);
+
+  return {
+    requestedPoints: pointsToReverse,
+    reversedPoints,
+    shortfallPoints: pointsToReverse - reversedPoints,
+  };
 };
 
 export const listCustomers = async (query: ListCustomersQuery): Promise<PaginatedCustomersResult> => {

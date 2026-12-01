@@ -120,15 +120,46 @@ export const parseDateOrDefaultNow = (rawDate: string | undefined, fieldLabel = 
   return parsed;
 };
 
-export const formatDateYmdInTimezone = (date: Date, tzOffset: string): string => {
-  let offsetMinutes = 0;
-  if (tzOffset !== 'Z') {
-    const match = /^([+-])(\d{2}):(\d{2})$/.exec(tzOffset);
-    if (match) {
-      const sign = match[1] === '-' ? -1 : 1;
-      offsetMinutes = sign * (Number(match[2]) * 60 + Number(match[3]));
-    }
+const parseTimezoneOffsetMinutes = (tzOffset: string): number => {
+  if (tzOffset === 'Z') {
+    return 0;
   }
+  const match = /^([+-])(\d{2}):(\d{2})$/.exec(tzOffset);
+  if (!match) {
+    return 0;
+  }
+  const sign = match[1] === '-' ? -1 : 1;
+  return sign * (Number(match[2]) * 60 + Number(match[3]));
+};
+
+export const parseDateBoundaryInTimezone = (
+  rawDate: string,
+  boundary: 'start' | 'end',
+  tzOffset: string,
+): ParsedDateBoundary => {
+  const dateOnlyMatch = DATE_ONLY_REGEX.exec(rawDate);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    const timeSuffix = boundary === 'start' ? '00:00:00' : '23:59:59';
+    const offsetMinutes = parseTimezoneOffsetMinutes(tzOffset);
+    const utcMs =
+      boundary === 'start'
+        ? Date.UTC(year, month - 1, day, 0, 0, 0, 0) - offsetMinutes * 60_000
+        : Date.UTC(year, month - 1, day, 23, 59, 59, 999) - offsetMinutes * 60_000;
+
+    return {
+      sqlValue: `${rawDate} ${timeSuffix}`,
+      timestampMs: utcMs,
+    };
+  }
+
+  return parseDateBoundary(rawDate, boundary);
+};
+
+export const formatDateYmdInTimezone = (date: Date, tzOffset: string): string => {
+  const offsetMinutes = parseTimezoneOffsetMinutes(tzOffset);
   const shifted = new Date(date.getTime() + offsetMinutes * 60_000);
   const yyyy = shifted.getUTCFullYear();
   const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
@@ -142,6 +173,7 @@ export const dateUtil = {
   isValidCalendarDate,
   isValidIsoDateOrDateTime,
   parseDateBoundary,
+  parseDateBoundaryInTimezone,
   resolveDateRange,
   parseDateOrDefaultNow,
   formatDateYmdInTimezone,

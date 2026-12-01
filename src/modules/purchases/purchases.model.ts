@@ -30,6 +30,7 @@ interface PurchaseItemRow extends RowDataPacket {
   product_id: number;
   qty: number;
   cost_price: string | number;
+  previous_cost_price: string | number | null;
   subtotal: string | number;
   p_id?: number | null;
   p_name?: string | null;
@@ -75,6 +76,7 @@ export interface PurchaseItemRecord {
   product: PurchaseProductSummary | null;
   qty: number;
   costPrice: number;
+  previousCostPrice: number | null;
   subtotal: number;
 }
 
@@ -129,6 +131,7 @@ export interface CreatePurchaseItemFields {
   productId: number;
   qty: number;
   costPrice: number;
+  previousCostPrice?: number | null;
   subtotal: number;
 }
 
@@ -155,6 +158,7 @@ const PURCHASE_ITEM_SELECT_COLUMNS = `
   pi.product_id,
   pi.qty,
   pi.cost_price,
+  pi.previous_cost_price,
   pi.subtotal,
   p.id AS p_id,
   p.name AS p_name,
@@ -215,6 +219,10 @@ const mapPurchaseItemRow = (row: PurchaseItemRow): PurchaseItemRecord => ({
       : null,
   qty: Number(row.qty),
   costPrice: Number(row.cost_price),
+  previousCostPrice:
+    row.previous_cost_price !== null && row.previous_cost_price !== undefined
+      ? Number(row.previous_cost_price)
+      : null,
   subtotal: Number(row.subtotal),
 });
 
@@ -419,17 +427,40 @@ export const createPurchaseItems = async (purchaseId: number, items: CreatePurch
   }
 
   const db = getExecutor(connection);
-  const placeholders = items.map(() => '(?, ?, ?, ?, ?)').join(', ');
-  const params: Array<number> = [];
+  const placeholders = items.map(() => '(?, ?, ?, ?, ?, ?)').join(', ');
+  const params: Array<number | null> = [];
 
   for (const item of items) {
-    params.push(purchaseId, item.productId, item.qty, item.costPrice, item.subtotal);
+    params.push(
+      purchaseId,
+      item.productId,
+      item.qty,
+      item.costPrice,
+      item.previousCostPrice ?? null,
+      item.subtotal,
+    );
   }
 
   const [result] = await db.execute<ResultSetHeader>(
-    `INSERT INTO purchase_items (purchase_id, product_id, qty, cost_price, subtotal)
+    `INSERT INTO purchase_items (purchase_id, product_id, qty, cost_price, previous_cost_price, subtotal)
      VALUES ${placeholders}`,
     params,
+  );
+
+  return result.affectedRows;
+};
+
+export const updatePurchaseItemPreviousCostPrice = async (
+  itemId: number,
+  previousCostPrice: number,
+  connection: PoolConnection | null = null,
+): Promise<number> => {
+  const db = getExecutor(connection);
+  const [result] = await db.execute<ResultSetHeader>(
+    `UPDATE purchase_items
+     SET previous_cost_price = ?
+     WHERE id = ?`,
+    [previousCostPrice, itemId],
   );
 
   return result.affectedRows;
@@ -455,6 +486,7 @@ export const purchasesModel = {
   findPurchaseItemsByPurchaseId,
   createPurchase,
   createPurchaseItems,
+  updatePurchaseItemPreviousCostPrice,
   updatePurchaseStatusById,
 };
 

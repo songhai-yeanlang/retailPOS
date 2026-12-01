@@ -64,11 +64,13 @@ export const createPurchaseSchema: ValidationSchema = {
       )
       .min(1)
       .max(200)
+      .unique('productId')
       .required()
       .messages({
         'array.base': 'Items must be an array',
         'array.min': 'At least one purchase item is required',
         'array.max': 'A purchase cannot exceed 200 line items',
+        'array.unique': 'Duplicate productId in purchase items is not allowed',
         'any.required': 'Purchase items are required',
       }),
   }),

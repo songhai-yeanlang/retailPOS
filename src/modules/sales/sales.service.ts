@@ -13,17 +13,25 @@ import auditLogsService from '../audit-logs/audit-logs.service';
 import customersService from '../customers/customers.service';
 import paymentsService from '../payments/payments.service';
 import productsService from '../products/products.service';
+import promotionsService from '../promotions/promotions.service';
 import settingsService from '../settings/settings.service';
 import salesModel from './sales.model';
 import type {
   CreateSaleItemFields,
   SaleDetailRecord,
+  SaleItemRecord,
   SaleRecord,
   SaleSortField,
   SaleStatus,
 } from './sales.model';
 
 const MAX_MONEY_CENTS = 999999999999;
+
+export type PublicSaleItemRecord = SaleItemRecord | Omit<SaleItemRecord, 'costPrice'>;
+
+export interface PublicSaleDetailRecord extends SaleRecord {
+  items: PublicSaleItemRecord[];
+}
 
 export interface ListSalesQuery {
   page: number;
@@ -53,6 +61,7 @@ export interface CreateSaleInput {
   customerId?: number | string | null;
   paymentMethodId: number;
   paymentRef?: string | null;
+  promoCode?: string | null;
   discount: number;
   tax: number;
   paidAmount: number;
@@ -64,6 +73,26 @@ export interface UpdateSaleStatusInput {
   status: 'cancelled' | 'refunded';
   reason?: string | null;
 }
+
+const sanitizeSaleDetailForActor = (
+  detail: SaleDetailRecord,
+  actor: AuthUser,
+): PublicSaleDetailRecord => {
+  if (actor.role !== 'cashier') {
+    return detail;
+  }
+
+  return {
+    ...detail,
+    items: detail.items.map(({ costPrice: _costPrice, ...rest }) => rest),
+  };
+};
+
+const assertCanViewSale = (actor: AuthUser, sale: SaleRecord): void => {
+  if (actor.role === 'cashier' && sale.userId !== actor.id) {
+    throw ApiError.forbidden('You do not have permission to view another cashier\'s sale');
+  }
+};
 
 const generateInvoiceNo = async (connection: PoolConnection): Promise<string> => {
   const datePart = formatDateYmdInTimezone(new Date(), env.db.timezone);
@@ -96,13 +125,17 @@ const getSaleDetailWithConnection = async (
   };
 };
 
-export const listSales = async (query: ListSalesQuery): Promise<PaginatedSalesResult> => {
+export const listSales = async (
+  actor: AuthUser,
+  query: ListSalesQuery,
+): Promise<PaginatedSalesResult> => {
   const { sqlStartDate, sqlEndDate } = resolveDateRange(query.startDate, query.endDate);
+  const scopedUserId = actor.role === 'cashier' ? actor.id : query.userId;
 
   const { items, total } = await salesModel.findSales({
     page: query.page,
     limit: query.limit,
-    userId: query.userId,
+    userId: scopedUserId,
     customerId: query.customerId,
     paymentMethodId: query.paymentMethodId,
     status: query.status,
@@ -126,16 +159,20 @@ export const listSales = async (query: ListSalesQuery): Promise<PaginatedSalesRe
   };
 };
 
-export const getSaleById = async (id: number): Promise<SaleDetailRecord> => {
+export const getSaleById = async (actor: AuthUser, id: number): Promise<PublicSaleDetailRecord> => {
   const detail = await getSaleDetailWithConnection(id);
   if (!detail) {
     throw ApiError.notFound('Sale not found');
   }
 
-  return detail;
+  assertCanViewSale(actor, detail);
+  return sanitizeSaleDetailForActor(detail, actor);
 };
 
-export const getSaleByInvoiceNo = async (invoiceNo: string): Promise<SaleDetailRecord> => {
+export const getSaleByInvoiceNo = async (
+  actor: AuthUser,
+  invoiceNo: string,
+): Promise<PublicSaleDetailRecord> => {
   const normalizedInvoiceNo = invoiceNo.trim();
   if (!normalizedInvoiceNo) {
     throw ApiError.badRequest('Invoice number is required');
@@ -146,18 +183,16 @@ export const getSaleByInvoiceNo = async (invoiceNo: string): Promise<SaleDetailR
     throw ApiError.notFound('Sale not found');
   }
 
+  assertCanViewSale(actor, sale);
   const items = await salesModel.findSaleItemsBySaleId(sale.id);
-  return {
-    ...sale,
-    items,
-  };
+  return sanitizeSaleDetailForActor({ ...sale, items }, actor);
 };
 
 export const createSale = async (
   actor: AuthUser,
   input: CreateSaleInput,
   meta: RequestMetadata,
-): Promise<SaleDetailRecord> => {
+): Promise<PublicSaleDetailRecord> => {
   if (!Number.isInteger(input.paymentMethodId) || input.paymentMethodId <= 0) {
     throw ApiError.badRequest('Payment method ID must be a positive integer');
   }
@@ -180,7 +215,20 @@ export const createSale = async (
 
   const normalizedCustomerId = normalizeNullableId(input.customerId, 'Customer ID');
   const normalizedPaymentRef = normalizeNullableText(input.paymentRef) ?? null;
+  const normalizedPromoCode = normalizeNullableText(input.promoCode)?.toUpperCase() ?? null;
   const normalizedNote = normalizeNullableText(input.note) ?? null;
+  const manualDiscountCents = toCents(input.discount);
+
+  if (normalizedPromoCode !== null && manualDiscountCents > 0) {
+    throw ApiError.badRequest('Cannot combine a manual discount with a promo code');
+  }
+
+  // Business Rule: Cashiers cannot apply manual discounts; discounts require an owner-managed promo code
+  if (actor.role === 'cashier' && manualDiscountCents > 0) {
+    throw ApiError.forbidden(
+      'Cashiers are not allowed to apply manual discounts. Please use an owner-approved promo code.',
+    );
+  }
 
   const qtyByProduct = new Map<number, number>();
   for (const item of input.items) {
@@ -195,7 +243,7 @@ export const createSale = async (
 
   const sortedProductIds = [...qtyByProduct.keys()].sort((a, b) => a - b);
 
-  return withTransaction(async (connection) => {
+  const createdDetail = await withTransaction(async (connection) => {
     const paymentMethod = await paymentsService.getActivePaymentMethodForCheckout(
       input.paymentMethodId,
       connection,
@@ -260,8 +308,20 @@ export const createSale = async (
       });
     }
 
-    const discountCents = toCents(input.discount);
-    if (discountCents > subtotalCents) {
+    let promotionId: number | null = null;
+    let appliedPromoCode: string | null = null;
+    let discountCents = manualDiscountCents;
+
+    if (normalizedPromoCode !== null) {
+      const appliedPromo = await promotionsService.consumePromoCodeForCheckout(
+        normalizedPromoCode,
+        subtotalCents,
+        connection,
+      );
+      promotionId = appliedPromo.promotionId;
+      appliedPromoCode = appliedPromo.promoCode;
+      discountCents = appliedPromo.discountCents;
+    } else if (discountCents > subtotalCents) {
       throw ApiError.badRequest('Discount cannot exceed subtotal');
     }
 
@@ -289,6 +349,17 @@ export const createSale = async (
 
     const exchangeRate = await settingsService.getEffectiveExchangeRate(connection);
 
+    let awardedPoints = 0;
+    const eligiblePoints = Math.floor(totalAmountCents / 100);
+    if (lockedCustomer && eligiblePoints > 0) {
+      awardedPoints = await customersService.awardLoyaltyPointsInTx(
+        lockedCustomer.id,
+        lockedCustomer.points,
+        eligiblePoints,
+        connection,
+      );
+    }
+
     let saleId: number | null = null;
     for (let attempt = 0; attempt < 5; attempt++) {
       const invoiceNo = await generateInvoiceNo(connection);
@@ -300,12 +371,15 @@ export const createSale = async (
             customerId: normalizedCustomerId,
             paymentMethodId: paymentMethod.id,
             paymentRef: normalizedPaymentRef,
+            promotionId,
+            promoCode: appliedPromoCode,
             subtotal,
             discount,
             tax,
             totalAmount,
             paidAmount,
             changeAmount,
+            pointsEarned: awardedPoints,
             exchangeRate,
             status: 'completed',
             note: normalizedNote,
@@ -332,16 +406,6 @@ export const createSale = async (
       await productsService.setProductStockInTx(productId, locked.stockQty - soldQty, connection);
     }
 
-    const earnedPoints = Math.floor(totalAmountCents / 100);
-    if (lockedCustomer && earnedPoints > 0) {
-      await customersService.awardLoyaltyPointsInTx(
-        lockedCustomer.id,
-        lockedCustomer.points,
-        earnedPoints,
-        connection,
-      );
-    }
-
     const created = await getSaleDetailWithConnection(saleId, connection);
     if (!created) {
       throw ApiError.internal('Failed to retrieve created sale');
@@ -358,7 +422,11 @@ export const createSale = async (
           invoiceNo: created.invoiceNo,
           customerId: created.customerId,
           paymentMethodId: created.paymentMethodId,
+          promotionId: created.promotionId,
+          promoCode: created.promoCode,
+          discount: created.discount,
           totalAmount: created.totalAmount,
+          pointsEarned: created.pointsEarned,
           status: created.status,
           itemCount: created.itemCount,
           totalQty: created.totalQty,
@@ -371,6 +439,8 @@ export const createSale = async (
 
     return created;
   });
+
+  return sanitizeSaleDetailForActor(createdDetail, actor);
 };
 
 export const updateSaleStatus = async (
@@ -434,9 +504,18 @@ export const updateSaleStatus = async (
       await productsService.setProductStockInTx(productId, locked.stockQty + qtyToRestore, connection);
     }
 
-    if (existing.customerId !== null) {
-      const pointsToReverse = Math.floor(toCents(existing.totalAmount) / 100);
-      await customersService.reverseLoyaltyPointsInTx(existing.customerId, pointsToReverse, connection);
+    let pointsReversal = { requestedPoints: 0, reversedPoints: 0, shortfallPoints: 0 };
+    if (existing.customerId !== null && existing.pointsEarned > 0) {
+      pointsReversal = await customersService.reverseLoyaltyPointsInTx(
+        existing.customerId,
+        existing.pointsEarned,
+        connection,
+      );
+    }
+
+    let promoUsageReleased = false;
+    if (existing.promotionId !== null) {
+      promoUsageReleased = await promotionsService.releasePromoCodeInTx(existing.promotionId, connection);
     }
 
     await salesModel.updateSaleStatusById(existing.id, input.status, connection);
@@ -453,7 +532,15 @@ export const updateSaleStatus = async (
         tableName: 'sales',
         recordId: updated.id,
         oldValues: { status: existing.status },
-        newValues: { status: updated.status, reason: normalizedReason },
+        newValues: {
+          status: updated.status,
+          reason: normalizedReason,
+          pointsRequested: pointsReversal.requestedPoints,
+          pointsReversed: pointsReversal.reversedPoints,
+          pointsShortfall: pointsReversal.shortfallPoints,
+          promoCode: existing.promoCode,
+          promoUsageReleased,
+        },
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       },
