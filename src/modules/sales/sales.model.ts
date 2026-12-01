@@ -13,12 +13,15 @@ interface SaleRow extends RowDataPacket {
   customer_id: number | null;
   payment_method_id: number;
   payment_ref: string | null;
+  promotion_id: number | null;
+  promo_code: string | null;
   subtotal: string | number;
   discount: string | number;
   tax: string | number;
   total_amount: string | number;
   paid_amount: string | number;
   change_amount: string | number;
+  points_earned: number;
   exchange_rate: string | number;
   status: SaleStatus;
   note: string | null;
@@ -108,12 +111,15 @@ export interface SaleRecord {
   paymentMethodId: number;
   paymentMethod: SalePaymentMethodSummary | null;
   paymentRef: string | null;
+  promotionId: number | null;
+  promoCode: string | null;
   subtotal: number;
   discount: number;
   tax: number;
   totalAmount: number;
   paidAmount: number;
   changeAmount: number;
+  pointsEarned: number;
   exchangeRate: number;
   status: SaleStatus;
   note: string | null;
@@ -151,12 +157,15 @@ export interface CreateSaleFields {
   customerId: number | null;
   paymentMethodId: number;
   paymentRef: string | null;
+  promotionId: number | null;
+  promoCode: string | null;
   subtotal: number;
   discount: number;
   tax: number;
   totalAmount: number;
   paidAmount: number;
   changeAmount: number;
+  pointsEarned: number;
   exchangeRate: number;
   status: SaleStatus;
   note: string | null;
@@ -177,12 +186,15 @@ const SALE_SELECT_COLUMNS = `
   sa.customer_id,
   sa.payment_method_id,
   sa.payment_ref,
+  sa.promotion_id,
+  sa.promo_code,
   sa.subtotal,
   sa.discount,
   sa.tax,
   sa.total_amount,
   sa.paid_amount,
   sa.change_amount,
+  sa.points_earned,
   sa.exchange_rate,
   sa.status,
   sa.note,
@@ -205,12 +217,15 @@ const SALE_BASE_COLUMNS = `
   customer_id,
   payment_method_id,
   payment_ref,
+  promotion_id,
+  promo_code,
   subtotal,
   discount,
   tax,
   total_amount,
   paid_amount,
   change_amount,
+  points_earned,
   exchange_rate,
   status,
   note,
@@ -270,12 +285,15 @@ const mapSaleRow = (row: SaleRow): SaleRecord => ({
         }
       : null,
   paymentRef: row.payment_ref,
+  promotionId: row.promotion_id !== null && row.promotion_id !== undefined ? Number(row.promotion_id) : null,
+  promoCode: row.promo_code ?? null,
   subtotal: Number(row.subtotal),
   discount: Number(row.discount),
   tax: Number(row.tax),
   totalAmount: Number(row.total_amount),
   paidAmount: Number(row.paid_amount),
   changeAmount: Number(row.change_amount),
+  pointsEarned: Number(row.points_earned ?? 0),
   exchangeRate: Number(row.exchange_rate),
   status: row.status,
   note: row.note,
@@ -342,9 +360,9 @@ export const findSales = async (filters: FindSalesFilters, connection: PoolConne
   if (filters.search) {
     const likeTerm = `%${escapeLikePattern(filters.search)}%`;
     conditions.push(
-      `(sa.invoice_no LIKE ? ESCAPE '!' OR sa.payment_ref LIKE ? ESCAPE '!' OR sa.note LIKE ? ESCAPE '!' OR c.name LIKE ? ESCAPE '!' OR c.phone LIKE ? ESCAPE '!' OR u.full_name LIKE ? ESCAPE '!' OR u.username LIKE ? ESCAPE '!')`,
+      `(sa.invoice_no LIKE ? ESCAPE '!' OR sa.payment_ref LIKE ? ESCAPE '!' OR sa.promo_code LIKE ? ESCAPE '!' OR sa.note LIKE ? ESCAPE '!' OR c.name LIKE ? ESCAPE '!' OR c.phone LIKE ? ESCAPE '!' OR u.full_name LIKE ? ESCAPE '!' OR u.username LIKE ? ESCAPE '!')`,
     );
-    params.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+    params.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -528,20 +546,23 @@ export const createSale = async (fields: CreateSaleFields, connection: PoolConne
   const db = getExecutor(connection);
   const [result] = await db.execute<ResultSetHeader>(
     `INSERT INTO sales
-      (invoice_no, user_id, customer_id, payment_method_id, payment_ref, subtotal, discount, tax, total_amount, paid_amount, change_amount, exchange_rate, status, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (invoice_no, user_id, customer_id, payment_method_id, payment_ref, promotion_id, promo_code, subtotal, discount, tax, total_amount, paid_amount, change_amount, points_earned, exchange_rate, status, note)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       fields.invoiceNo,
       fields.userId,
       fields.customerId,
       fields.paymentMethodId,
       fields.paymentRef,
+      fields.promotionId,
+      fields.promoCode,
       fields.subtotal,
       fields.discount,
       fields.tax,
       fields.totalAmount,
       fields.paidAmount,
       fields.changeAmount,
+      fields.pointsEarned,
       fields.exchangeRate,
       fields.status,
       fields.note,

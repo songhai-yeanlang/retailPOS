@@ -596,9 +596,25 @@ export const getTopProducts = async (filters: TopProductsFilters, connection: Po
        c.name AS category_name,
        COUNT(DISTINCT si.sale_id) AS sales_count,
        COALESCE(SUM(si.qty), 0) AS qty_sold,
-       COALESCE(SUM(si.subtotal), 0) AS revenue,
+       COALESCE(
+         SUM(
+           CASE
+             WHEN s.subtotal > 0 THEN si.subtotal * GREATEST(0, s.subtotal - s.discount) / s.subtotal
+             ELSE si.subtotal
+           END
+         ),
+         0
+       ) AS revenue,
        COALESCE(SUM(si.qty * si.cost_price), 0) AS cost,
-       COALESCE(SUM(si.subtotal - (si.qty * si.cost_price)), 0) AS gross_profit
+       COALESCE(
+         SUM(
+           (CASE
+              WHEN s.subtotal > 0 THEN si.subtotal * GREATEST(0, s.subtotal - s.discount) / s.subtotal
+              ELSE si.subtotal
+            END) - (si.qty * si.cost_price)
+         ),
+         0
+       ) AS gross_profit
      FROM sale_items si
      INNER JOIN sales s ON si.sale_id = s.id
      INNER JOIN products p ON si.product_id = p.id

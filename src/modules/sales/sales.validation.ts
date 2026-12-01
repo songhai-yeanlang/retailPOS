@@ -61,6 +61,15 @@ export const createSaleSchema: ValidationSchema = {
     paymentRef: Joi.string().trim().max(100).allow('', null).optional().messages({
       'string.max': 'Payment reference must not exceed 100 characters',
     }),
+    promoCode: Joi.string()
+      .trim()
+      .uppercase()
+      .pattern(/^[A-Za-z0-9_-]{2,50}$/)
+      .allow('', null)
+      .optional()
+      .messages({
+        'string.pattern.base': 'Promo code must be 2-50 characters and contain only letters, numbers, hyphens, or underscores',
+      }),
     discount: nonNegativeMoneyField('Discount').empty(Joi.valid('', null)).default(0),
     tax: nonNegativeMoneyField('Tax').empty(Joi.valid('', null)).default(0),
     paidAmount: nonNegativeMoneyField('Paid amount').required(),

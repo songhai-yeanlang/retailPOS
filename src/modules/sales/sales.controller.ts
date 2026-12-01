@@ -10,8 +10,12 @@ import type {
 
 export const listSales = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const query = req.query as unknown as ListSalesQuery;
-    const { items, pagination } = await salesService.listSales(query);
+    const { items, pagination } = await salesService.listSales(req.user, query);
 
     res.status(200).json({
       success: true,
@@ -26,8 +30,12 @@ export const listSales = async (req: Request, res: Response, next: NextFunction)
 
 export const getSaleById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const id = Number(req.params.id);
-    const data = await salesService.getSaleById(id);
+    const data = await salesService.getSaleById(req.user, id);
 
     res.status(200).json({
       success: true,
@@ -41,8 +49,12 @@ export const getSaleById = async (req: Request, res: Response, next: NextFunctio
 
 export const getSaleByInvoiceNo = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
+    if (!req.user) {
+      throw ApiError.unauthorized('Authentication is required');
+    }
+
     const invoiceNo = String(req.params.invoiceNo);
-    const data = await salesService.getSaleByInvoiceNo(invoiceNo);
+    const data = await salesService.getSaleByInvoiceNo(req.user, invoiceNo);
 
     res.status(200).json({
       success: true,

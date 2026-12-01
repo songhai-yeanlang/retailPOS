@@ -141,7 +141,37 @@ CREATE TABLE IF NOT EXISTS payment_methods (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 10. Sales Table (Sales Invoices / POS Headers)
+-- 10. Promotions Table (Owner-Managed Promo Codes)
+-- ==========================================
+CREATE TABLE IF NOT EXISTS promotions (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    code VARCHAR(50) NOT NULL UNIQUE,
+    name VARCHAR(150) NOT NULL,
+    discount_type ENUM('percent', 'fixed') NOT NULL DEFAULT 'percent',
+    discount_value DECIMAL(12, 2) NOT NULL,
+    min_subtotal DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
+    max_discount DECIMAL(12, 2) NULL,
+    usage_limit INT UNSIGNED NULL,
+    used_count INT UNSIGNED NOT NULL DEFAULT 0,
+    starts_at DATETIME NULL,
+    expires_at DATETIME NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_by INT NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_promotions_active_dates (is_active, starts_at, expires_at),
+    CONSTRAINT chk_promotions_values CHECK (
+        discount_value > 0
+        AND min_subtotal >= 0
+        AND (max_discount IS NULL OR max_discount > 0)
+        AND (usage_limit IS NULL OR usage_limit > 0)
+        AND (discount_type <> 'percent' OR discount_value <= 100)
+    ),
+    FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+-- ==========================================
+-- 11. Sales Table (Sales Invoices / POS Headers)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS sales (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -150,6 +180,8 @@ CREATE TABLE IF NOT EXISTS sales (
     customer_id INT,
     payment_method_id INT NOT NULL,
     payment_ref VARCHAR(100) NULL,
+    promotion_id INT NULL,
+    promo_code VARCHAR(50) NULL,
     subtotal DECIMAL(12, 2) NOT NULL,
     discount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
     tax DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
@@ -157,6 +189,7 @@ CREATE TABLE IF NOT EXISTS sales (
     paid_amount DECIMAL(12, 2) NOT NULL,
     change_amount DECIMAL(12, 2) NOT NULL DEFAULT 0.00,
     exchange_rate DECIMAL(12, 2) NOT NULL DEFAULT 4100.00,
+    points_earned INT NOT NULL DEFAULT 0,
     status ENUM('completed', 'cancelled', 'refunded') NOT NULL DEFAULT 'completed',
     note TEXT,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -165,16 +198,18 @@ CREATE TABLE IF NOT EXISTS sales (
     INDEX idx_sales_customer_status (customer_id, status),
     INDEX idx_sales_payment_status_created (payment_method_id, status, created_at),
     INDEX idx_sales_user_status_created (user_id, status, created_at),
+    INDEX idx_sales_promotion (promotion_id),
     CONSTRAINT chk_sales_amounts CHECK (
-        subtotal >= 0 AND discount >= 0 AND tax >= 0 AND total_amount >= 0 AND paid_amount >= 0 AND change_amount >= 0 AND exchange_rate > 0
+        subtotal >= 0 AND discount >= 0 AND tax >= 0 AND total_amount >= 0 AND paid_amount >= 0 AND change_amount >= 0 AND exchange_rate > 0 AND points_earned >= 0
     ),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT,
     FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE SET NULL,
-    FOREIGN KEY (payment_method_id) REFERENCES payment_methods(id) ON DELETE RESTRICT
+    FOREIGN KEY (payment_method_id) REFERENCES payment_methods(id) ON DELETE RESTRICT,
+    FOREIGN KEY (promotion_id) REFERENCES promotions(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 11. Sale Items Table (Line Items per Invoice)
+-- 12. Sale Items Table (Line Items per Invoice)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS sale_items (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -192,7 +227,7 @@ CREATE TABLE IF NOT EXISTS sale_items (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 12. Purchases Table (Stock-In Headers)
+-- 13. Purchases Table (Stock-In Headers)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS purchases (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -212,7 +247,7 @@ CREATE TABLE IF NOT EXISTS purchases (
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 13. Purchase Items Table (Line Items per Purchase)
+-- 14. Purchase Items Table (Line Items per Purchase)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS purchase_items (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -220,16 +255,17 @@ CREATE TABLE IF NOT EXISTS purchase_items (
     product_id INT NOT NULL,
     qty INT NOT NULL,
     cost_price DECIMAL(12, 2) NOT NULL,
+    previous_cost_price DECIMAL(12, 2) NULL,
     subtotal DECIMAL(12, 2) NOT NULL,
     CONSTRAINT chk_purchase_items_values CHECK (
-        qty > 0 AND cost_price >= 0 AND subtotal >= 0
+        qty > 0 AND cost_price >= 0 AND (previous_cost_price IS NULL OR previous_cost_price >= 0) AND subtotal >= 0
     ),
     FOREIGN KEY (purchase_id) REFERENCES purchases(id) ON DELETE CASCADE,
     FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;
 
 -- ==========================================
--- 14. Audit Logs Table (Track Critical User Actions)
+-- 15. Audit Logs Table (Track Critical User Actions)
 -- ==========================================
 CREATE TABLE IF NOT EXISTS audit_logs (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,

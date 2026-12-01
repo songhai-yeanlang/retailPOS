@@ -55,4 +55,11 @@ export const authRateLimiter = createRateLimiter({
   message: 'Too many authentication attempts, please try again after 15 minutes',
 });
 
+export const promoValidateRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit: 60,
+  skipSuccessfulRequests: true,
+  message: 'Too many invalid promo code attempts, please try again later',
+});
+
 export default apiRateLimiter;

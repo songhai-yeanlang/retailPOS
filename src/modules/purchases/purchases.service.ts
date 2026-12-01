@@ -7,7 +7,7 @@ import type { AuthUser } from '../../types/auth.types';
 import type { RequestMetadata, SortOrder } from '../../types/common.types';
 import ApiError from '../../utils/api-error';
 import { formatDateYmdInTimezone, parseDateOrDefaultNow, resolveDateRange } from '../../utils/date.util';
-import { toCents } from '../../utils/money.util';
+import { round2, toCents } from '../../utils/money.util';
 import { isDuplicateEntryError, normalizeNullableId, normalizeNullableText } from '../../utils/sql.util';
 import auditLogsService from '../audit-logs/audit-logs.service';
 import productsService from '../products/products.service';
@@ -74,6 +74,41 @@ const generateReferenceNo = async (connection: PoolConnection): Promise<string> 
   }
 
   throw ApiError.internal('Failed to generate unique purchase reference number');
+};
+
+const computeWeightedAverageCost = (
+  currentStockQty: number,
+  currentCostPrice: number,
+  incomingQty: number,
+  incomingCostPrice: number,
+): number => {
+  if (currentStockQty <= 0) {
+    return round2(incomingCostPrice);
+  }
+  const totalQty = currentStockQty + incomingQty;
+  const totalValueCents = currentStockQty * toCents(currentCostPrice) + incomingQty * toCents(incomingCostPrice);
+  return Math.round(totalValueCents / totalQty) / 100;
+};
+
+const computeRevertedCostOnCancel = (
+  currentStockQty: number,
+  currentCostPrice: number,
+  deductedQty: number,
+  purchaseCostPrice: number,
+  previousCostPrice: number | null,
+): number => {
+  const remainingQty = currentStockQty - deductedQty;
+  if (remainingQty <= 0) {
+    return previousCostPrice !== null ? round2(previousCostPrice) : round2(currentCostPrice);
+  }
+
+  const remainingValueCents =
+    currentStockQty * toCents(currentCostPrice) - deductedQty * toCents(purchaseCostPrice);
+  if (remainingValueCents >= 0) {
+    return Math.round(remainingValueCents / remainingQty) / 100;
+  }
+
+  return previousCostPrice !== null ? round2(previousCostPrice) : round2(currentCostPrice);
 };
 
 const assertCanManagePurchases = (actor: AuthUser): void => {
@@ -171,6 +206,10 @@ export const createPurchase = async (
       throw ApiError.badRequest('Item cost price must be a non-negative number');
     }
 
+    if (qtyAndCostByProduct.has(item.productId)) {
+      throw ApiError.badRequest('Duplicate productId in purchase items is not allowed');
+    }
+
     const costPriceCents = toCents(item.costPrice);
     const subtotalCents = item.qty * costPriceCents;
     if (!Number.isSafeInteger(subtotalCents) || subtotalCents > MAX_MONEY_CENTS) {
@@ -189,12 +228,12 @@ export const createPurchase = async (
       productId: item.productId,
       qty: item.qty,
       costPrice: roundedCostPrice,
+      previousCostPrice: null,
       subtotal,
     });
 
-    const prev = qtyAndCostByProduct.get(item.productId);
     qtyAndCostByProduct.set(item.productId, {
-      totalQty: (prev?.totalQty ?? 0) + item.qty,
+      totalQty: item.qty,
       latestCostPrice: roundedCostPrice,
     });
   }
@@ -215,7 +254,7 @@ export const createPurchase = async (
     }
 
     // Lock products in canonical ID order to prevent deadlocks and validate existence/overflow
-    const lockedProducts = new Map<number, { stockQty: number; name: string }>();
+    const lockedProducts = new Map<number, { stockQty: number; costPrice: number; name: string }>();
     for (const productId of sortedProductIds) {
       const product = await productsService.lockProductById(productId, connection);
       if (!product) {
@@ -227,8 +266,18 @@ export const createPurchase = async (
         productsService.assertStockWithinLimit(product.name, product.stockQty + delta.totalQty);
       }
 
-      lockedProducts.set(productId, { stockQty: product.stockQty, name: product.name });
+      lockedProducts.set(productId, {
+        stockQty: product.stockQty,
+        costPrice: product.costPrice,
+        name: product.name,
+      });
     }
+
+    const itemsToPersist: CreatePurchaseItemFields[] = preparedItems.map((item) => ({
+      ...item,
+      previousCostPrice:
+        input.status === 'received' ? (lockedProducts.get(item.productId)?.costPrice ?? null) : null,
+    }));
 
     let purchaseId: number | null = null;
     const maxAttempts = normalizedRef !== null ? 1 : 5;
@@ -265,16 +314,22 @@ export const createPurchase = async (
       throw ApiError.internal('Failed to generate unique purchase reference number');
     }
 
-    await purchasesModel.createPurchaseItems(purchaseId, preparedItems, connection);
+    await purchasesModel.createPurchaseItems(purchaseId, itemsToPersist, connection);
 
     if (input.status === 'received') {
       for (const productId of sortedProductIds) {
         const locked = lockedProducts.get(productId)!;
         const delta = qtyAndCostByProduct.get(productId)!;
+        const nextCostPrice = computeWeightedAverageCost(
+          locked.stockQty,
+          locked.costPrice,
+          delta.totalQty,
+          delta.latestCostPrice,
+        );
         await productsService.setProductStockAndCostInTx(
           productId,
           locked.stockQty + delta.totalQty,
-          delta.latestCostPrice,
+          nextCostPrice,
           connection,
         );
       }
@@ -345,17 +400,21 @@ export const updatePurchaseStatus = async (
     const items = await purchasesModel.findPurchaseItemsByPurchaseId(existing.id, connection);
 
     if (existing.status === 'pending' && input.status === 'received') {
-      const qtyAndCostByProduct = new Map<number, { totalQty: number; latestCostPrice: number }>();
+      const qtyAndCostByProduct = new Map<
+        number,
+        { totalQty: number; totalCostCents: number; itemIds: number[] }
+      >();
       for (const item of items) {
         const prev = qtyAndCostByProduct.get(item.productId);
         qtyAndCostByProduct.set(item.productId, {
           totalQty: (prev?.totalQty ?? 0) + item.qty,
-          latestCostPrice: item.costPrice,
+          totalCostCents: (prev?.totalCostCents ?? 0) + item.qty * toCents(item.costPrice),
+          itemIds: [...(prev?.itemIds ?? []), item.id],
         });
       }
 
       const sortedProductIds = [...qtyAndCostByProduct.keys()].sort((a, b) => a - b);
-      const lockedProducts = new Map<number, { stockQty: number; name: string }>();
+      const lockedProducts = new Map<number, { stockQty: number; costPrice: number; name: string }>();
 
       for (const productId of sortedProductIds) {
         const product = await productsService.lockProductById(productId, connection);
@@ -366,27 +425,51 @@ export const updatePurchaseStatus = async (
         const delta = qtyAndCostByProduct.get(productId)!;
         productsService.assertStockWithinLimit(product.name, product.stockQty + delta.totalQty);
 
-        lockedProducts.set(productId, { stockQty: product.stockQty, name: product.name });
+        lockedProducts.set(productId, {
+          stockQty: product.stockQty,
+          costPrice: product.costPrice,
+          name: product.name,
+        });
       }
 
       for (const productId of sortedProductIds) {
         const locked = lockedProducts.get(productId)!;
         const delta = qtyAndCostByProduct.get(productId)!;
+        const incomingAvgCost = Math.round(delta.totalCostCents / delta.totalQty) / 100;
+        const nextCostPrice = computeWeightedAverageCost(
+          locked.stockQty,
+          locked.costPrice,
+          delta.totalQty,
+          incomingAvgCost,
+        );
+
+        for (const itemId of delta.itemIds) {
+          await purchasesModel.updatePurchaseItemPreviousCostPrice(itemId, locked.costPrice, connection);
+        }
+
         await productsService.setProductStockAndCostInTx(
           productId,
           locked.stockQty + delta.totalQty,
-          delta.latestCostPrice,
+          nextCostPrice,
           connection,
         );
       }
     } else if (existing.status === 'received' && input.status === 'cancelled') {
-      const qtyByProduct = new Map<number, number>();
+      const cancelStatsByProduct = new Map<
+        number,
+        { totalQty: number; totalCostCents: number; previousCostPrice: number | null }
+      >();
       for (const item of items) {
-        qtyByProduct.set(item.productId, (qtyByProduct.get(item.productId) ?? 0) + item.qty);
+        const prev = cancelStatsByProduct.get(item.productId);
+        cancelStatsByProduct.set(item.productId, {
+          totalQty: (prev?.totalQty ?? 0) + item.qty,
+          totalCostCents: (prev?.totalCostCents ?? 0) + item.qty * toCents(item.costPrice),
+          previousCostPrice: prev?.previousCostPrice ?? item.previousCostPrice,
+        });
       }
 
-      const sortedProductIds = [...qtyByProduct.keys()].sort((a, b) => a - b);
-      const lockedProducts = new Map<number, { stockQty: number; name: string }>();
+      const sortedProductIds = [...cancelStatsByProduct.keys()].sort((a, b) => a - b);
+      const lockedProducts = new Map<number, { stockQty: number; costPrice: number; name: string }>();
 
       for (const productId of sortedProductIds) {
         const product = await productsService.lockProductById(productId, connection);
@@ -394,22 +477,35 @@ export const updatePurchaseStatus = async (
           throw ApiError.badRequest(`Product with ID ${productId} no longer exists`);
         }
 
-        const qtyToDeduct = qtyByProduct.get(productId)!;
-        if (product.stockQty < qtyToDeduct) {
+        const stats = cancelStatsByProduct.get(productId)!;
+        if (product.stockQty < stats.totalQty) {
           throw ApiError.badRequest(
-            `Insufficient stock for product "${product.name}" to cancel this purchase (available: ${product.stockQty}, required: ${qtyToDeduct})`,
+            `Insufficient stock for product "${product.name}" to cancel this purchase (available: ${product.stockQty}, required: ${stats.totalQty})`,
           );
         }
 
-        lockedProducts.set(productId, { stockQty: product.stockQty, name: product.name });
+        lockedProducts.set(productId, {
+          stockQty: product.stockQty,
+          costPrice: product.costPrice,
+          name: product.name,
+        });
       }
 
       for (const productId of sortedProductIds) {
         const locked = lockedProducts.get(productId)!;
-        const qtyToDeduct = qtyByProduct.get(productId)!;
-        await productsService.setProductStockInTx(
+        const stats = cancelStatsByProduct.get(productId)!;
+        const purchaseAvgCost = Math.round(stats.totalCostCents / stats.totalQty) / 100;
+        const revertedCostPrice = computeRevertedCostOnCancel(
+          locked.stockQty,
+          locked.costPrice,
+          stats.totalQty,
+          purchaseAvgCost,
+          stats.previousCostPrice,
+        );
+        await productsService.setProductStockAndCostInTx(
           productId,
-          locked.stockQty - qtyToDeduct,
+          locked.stockQty - stats.totalQty,
+          revertedCostPrice,
           connection,
         );
       }
